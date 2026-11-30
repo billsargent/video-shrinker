@@ -24,7 +24,10 @@ const n0 = (x: any) => +x || 0;
 type PlayFn = (f: any) => void;
 
 export default function App() {
-  const [tab, setTab] = useState('dash');
+  // Tab lives in the URL hash (#files, #dupes, …) so tabs can be linked, bookmarked and survive a refresh.
+  const [tab, setTabState] = useState(() => location.hash.slice(1).split('?')[0] || 'dash');
+  const setTab = (t: string) => { setTabState(t); history.replaceState(null, '', t === 'dash' ? location.pathname : `#${t}`); };
+  useEffect(() => { const h = () => setTabState(location.hash.slice(1).split('?')[0] || 'dash'); addEventListener('hashchange', h); return () => removeEventListener('hashchange', h); }, []);
   const [st, setSt] = useState<any>(null);
   const [playing, setPlaying] = useState<any>(null);
   useEffect(() => {
@@ -157,7 +160,8 @@ function Dash({ st, onPlay }: { st: any; onPlay: PlayFn }) {
 const STATUSES = ['', 'new', 'analyzed', 'encoding', 'done', 'skipped', 'broken', 'failed'];
 const DECISIONS = ['', 'encode', 'sample', 'audio', 'repair'];
 function Files({ onPlay }: { onPlay: PlayFn }) {
-  const [f, setF] = useState({ status: 'analyzed', decision: '', q: '', sort: 'priority', dir: 'desc', offset: 0 });
+  const hq = new URLSearchParams(location.hash.split('?')[1] || ''); // e.g. #files?status=done
+  const [f, setF] = useState({ status: hq.get('status') ?? 'analyzed', decision: hq.get('decision') ?? '', q: '', sort: hq.get('sort') ?? 'priority', dir: 'desc', offset: 0 });
   const [data, setData] = useState<any>({ rows: [], total: 0 });
   const load = useCallback(() => {
     const p = new URLSearchParams(Object.entries(f).map(([k, v]) => [k, String(v)]));
@@ -389,7 +393,8 @@ function Insights() {
       <section className="card wide">
         <h3>Space saved per day <span className="muted small">· total {fmtB(total)}</span></h3>
         {!hist.length ? <p className="muted">No encodes yet.</p> : (
-          <svg viewBox={`0 0 ${hist.length * 24} 140`} className="chart" preserveAspectRatio="none">
+          // Fixed 30-slot width: bars keep their shape and labels aren't stretched when there are only a few days.
+          <svg viewBox={`0 0 ${30 * 24} 140`} className="chart" preserveAspectRatio="xMinYMid meet">
             {hist.map((h: any, i: number) => {
               const bh = (h.saved / max) * 110; cum += h.saved;
               return <g key={i}><rect x={i * 24 + 3} y={120 - bh} width={18} height={bh} rx={3} className="barfill"><title>{`${h.d}: ${fmtB(h.saved)} (${h.n} files)`}</title></rect>

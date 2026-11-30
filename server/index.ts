@@ -13,7 +13,7 @@ import { calibration } from './scorer.js';
 import { modelReady, MODEL_PATH, MODEL_URL } from './tracks.js';
 import { thumb, checkTools, applyBin, pickPath, frameAt, streamArgs, BIN } from './ff.js';
 
-const PORT = 5174;
+const PORT = +(process.env.PORT || 5174);
 const app = Fastify();
 await recover();
 applyBin(getSettings());
@@ -268,7 +268,7 @@ app.get('/api/stream/:id', (req, reply) => {
   ff.on('close', () => reply.raw.end());
 });
 
-const webDir = path.resolve('dist/web');
+const webDir = path.resolve(import.meta.dirname, '../dist/web'); // independent of the working directory (which holds data/)
 if (fs.existsSync(webDir)) await app.register(fstatic, { root: webDir });
 
 await app.listen({ port: PORT, host: '127.0.0.1' });

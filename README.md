@@ -3,6 +3,8 @@
 A local web app for shrinking a large video library with ffmpeg: it re-encodes only the files that are worth it,
 keeps quality in check with VMAF, finds duplicates, repairs broken files, and can be paused and resumed at any time.
 
+![Dashboard](docs/screenshots/dashboard.png)
+
 ## Features
 
 - **Step-by-step pipeline** – Load → Analyze → Fingerprint → Health check → Encode, each with its own start/pause.
@@ -18,6 +20,24 @@ keeps quality in check with VMAF, finds duplicates, repairs broken files, and ca
 - **Built-in player** – play any file, compare before/after side by side or with a frame wipe.
 - **Safe by design** – originals are recycled, moved or replaced only after the new file is verified and staged;
   interrupted jobs recover cleanly on restart.
+
+## Screenshots
+
+Taken with a small demo library.
+
+| Files | Health |
+|---|---|
+| ![Files](docs/screenshots/files.png) | ![Health](docs/screenshots/health.png) |
+| **Duplicates** | **Insights** |
+| ![Duplicates](docs/screenshots/duplicates.png) | ![Insights](docs/screenshots/insights.png) |
+
+<details><summary>Settings</summary>
+
+![Settings](docs/screenshots/settings.png)
+
+</details>
+
+Tabs can be linked directly, e.g. `http://localhost:5174/#files?status=done`.
 
 ## Requirements
 
