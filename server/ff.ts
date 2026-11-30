@@ -17,15 +17,14 @@ export async function pickPath(kind: 'folder' | 'file', title: string, start?: s
     : `$d=New-Object System.Windows.Forms.OpenFileDialog; $d.Title=$env:VR_TITLE; $d.Filter='Programs (*.exe)|*.exe|All files (*.*)|*.*'; if($env:VR_START){$d.InitialDirectory=[IO.Path]::GetDirectoryName($env:VR_START)}; if($d.ShowDialog($f) -eq 'OK'){[Console]::Out.Write($d.FileName)}`;
   const script = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.Form -Property @{TopMost=$true}; ${ps}`;
   const r = await run('powershell', ['-NoProfile', '-STA', '-Command', script], { env: { ...process.env, VR_TITLE: title, VR_START: start || '' } });
-  const p = r.stdout.toString('utf8').trim();
-  return p || null;
+  return r.stdout.toString('utf8').trim() || null;
 }
 
 /** Returns a list of problems with the ffmpeg install (empty = OK). */
 export async function checkTools() {
   const issues: string[] = [];
   for (const [k, b] of Object.entries(BIN)) {
-    try { const r = await run(b, ['-version']); if (r.code) issues.push(`${k} failed to run`); } catch { issues.push(`${k} not found (set ${k.toUpperCase()} env var or add it to PATH)`); }
+    try { const r = await run(b, ['-version']); if (r.code) issues.push(`${k} failed to run`); } catch { issues.push(`${k} not found (set it in Settings → Tools or add it to PATH)`); }
   }
   if (!issues.length) {
     const f = await run(BIN.ffmpeg, ['-hide_banner', '-filters']);
@@ -48,6 +47,23 @@ export function run(cmd: string, args: string[], opts: { onStdout?: (b: Buffer) 
 }
 export const killAll = () => { for (const p of running) p.kill('SIGKILL'); };
 
+/** Parses `-progress pipe:1` output into a percentage + speed. */
+export function progressParser(duration: number, cb: (pct: number, speed: string) => void) {
+  let buf = '', pct = 0, speed = '';
+  return (b: Buffer) => {
+    buf += b.toString();
+    const lines = buf.split('\n');
+    buf = lines.pop()!;
+    for (const l of lines) {
+      const [k, v] = l.split('=');
+      if (k === 'out_time_us' && duration) pct = Math.min(100, (+v / 1e6 / duration) * 100) || pct;
+      else if (k === 'speed') speed = (v || '').trim();
+      else if (k === 'progress') cb(pct, speed);
+    }
+  };
+}
+
+const LOSSLESS_AUDIO = new Set(['flac', 'truehd', 'mlp', 'alac', 'wavpack', 'tta', 'ape', 'wmalossless']);
 export async function probe(file: string) {
   const r = await run(BIN.ffprobe, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file]);
   if (r.code) throw new Error(r.stderr.trim().slice(-300) || 'ffprobe failed');
@@ -55,17 +71,28 @@ export async function probe(file: string) {
   const streams: any[] = j.streams || [];
   const v = streams.find((s) => s.codec_type === 'video' && !s.disposition?.attached_pic);
   if (!v) throw new Error('no video stream');
-  const a = streams.find((s) => s.codec_type === 'audio');
+  const auds = streams.filter((s) => s.codec_type === 'audio');
+  const a = auds[0];
   const duration = +j.format?.duration || +v.duration || 0;
   const [n, d] = String(v.avg_frame_rate || v.r_frame_rate || '0/1').split('/').map(Number);
   let fps = n / (d || 1);
   if (!isFinite(fps) || fps <= 1 || fps > 240) fps = 30;
   const size = +j.format?.size || 0;
   const bitrate = +j.format?.bit_rate || (duration ? (size * 8) / duration : 0);
-  let abr = 0;
-  for (const s of streams) if (s.codec_type === 'audio') abr += +s.bit_rate || 160000;
-  const vbitrate = Math.round(+v.bit_rate || Math.max(bitrate - abr, bitrate * 0.5));
-  return { codec: v.codec_name as string, width: v.width as number, height: v.height as number, fps, duration, bitrate: Math.round(bitrate), vbitrate, acodec: (a?.codec_name ?? null) as string | null, pix_fmt: (v.pix_fmt ?? null) as string | null };
+  let abr = 0, lossless = 0;
+  for (const s of auds) {
+    const ch = +s.channels || 2;
+    const isLossless = s.codec_name.startsWith('pcm_') || LOSSLESS_AUDIO.has(s.codec_name) || s.profile === 'DTS-HD MA';
+    if (isLossless) lossless = 1;
+    // Lossless streams often carry no bit_rate tag – estimate generously.
+    abr += +s.bit_rate || (isLossless ? ch * (+s.sample_rate || 48000) * (+s.bits_per_raw_sample || 16) * 0.7 : 160000);
+  }
+  const vbitrate = Math.round(+v.bit_rate || Math.max(bitrate - abr, bitrate * 0.3));
+  return {
+    codec: v.codec_name as string, width: v.width as number, height: v.height as number, fps, duration, bitrate: Math.round(bitrate), vbitrate,
+    acodec: (a?.codec_name ?? null) as string | null, pix_fmt: (v.pix_fmt ?? null) as string | null,
+    abitrate: Math.round(abr), achannels: a ? +a.channels || 2 : 0, audio_lossless: lossless,
+  };
 }
 
 /** Cheap exact-duplicate fingerprint: sha1 of first + last 1MB. */
@@ -108,8 +135,9 @@ export async function frameHashes(file: string) {
 }
 
 /** Lossless cut of a segment, made with the exact same seek as the test encode so frames line up 1:1. */
-export async function refCut(src: string, ss: number, t: number, out: string) {
-  const r = await run(BIN.ffmpeg, ['-hide_banner', '-v', 'error', '-y', '-ss', ss.toFixed(2), '-i', src, '-t', String(t), '-map', '0:v:0', '-an', '-sn', '-c:v', 'ffv1', out]);
+export async function refCut(src: string, ss: number, t: number, out: string, fpsOut?: number) {
+  const r = await run(BIN.ffmpeg, ['-hide_banner', '-v', 'error', '-y', '-ss', ss.toFixed(2), '-i', src, '-t', String(t), '-map', '0:v:0', '-an', '-sn',
+    ...(fpsOut ? ['-vf', `fps=${fpsOut}`] : []), '-c:v', 'ffv1', out]);
   if (r.code) throw new Error('reference cut failed: ' + r.stderr.trim().slice(-200));
 }
 
@@ -127,11 +155,57 @@ export async function thumb(src: string, at: number, out: string) {
   if (r.code) throw new Error('thumb failed');
 }
 
-const MP4_AUDIO = new Set(['aac', 'mp3', 'ac3', 'eac3', 'opus', 'alac']);
-const REENC_AUDIO = new Set(['flac', 'truehd', 'wmapro', 'wmav1', 'wmav2', 'wmalossless', 'cook', 'sipr', 'ra_144', 'ra_288', 'adpcm_ms', 'adpcm_ima_wav']);
+/** Full-quality still at time t, scaled to w×h so original and encode line up for comparison. */
+export async function frameAt(src: string, t: number, w: number, h: number, out: string) {
+  const r = await run(BIN.ffmpeg, ['-v', 'error', '-y', '-ss', t.toFixed(2), '-i', src, '-frames:v', '1', '-vf', `scale=${w}:${h}:flags=bicubic`, '-q:v', '2', out]);
+  if (r.code) throw new Error('frame failed: ' + r.stderr.slice(-200));
+}
 
-export function encodeArgs(o: { enc: Encoder; q: number; src: string; out: string; container: 'mkv' | 'mp4'; acodec?: string | null; subs?: boolean; ss?: number; t?: number; noAudio?: boolean; width: number; height: number; progress?: boolean }) {
+/** Can we decode frames near the end? Catches truncated downloads/copies cheaply. */
+export async function tailCheck(file: string, dur: number) {
+  const r = await run(BIN.ffmpeg, ['-v', 'error', '-ss', Math.max(0, dur - 4).toFixed(2), '-i', file, '-map', '0:v:0', '-frames:v', '3', '-f', 'framecrc', '-']);
+  return r.stdout.toString().split('\n').some((l) => l && !l.startsWith('#'));
+}
+
+/** Full decode of the file, collecting decoder/demuxer errors. */
+export async function deepCheck(file: string, onStdout?: (b: Buffer) => void) {
+  const r = await run(BIN.ffmpeg, ['-v', 'error', '-threads', '2', '-i', file, '-map', '0:v:0', '-map', '0:a?', '-f', 'null', '-', '-progress', 'pipe:1', '-nostats'], { onStdout });
+  const lines = r.stderr.split('\n').map((s) => s.trim()).filter(Boolean);
+  return {
+    errors: lines.length, first: lines[0] || (r.code ? 'decoder exited with an error' : ''), failed: r.code !== 0,
+    tsOnly: lines.length > 0 && lines.every((l) => /timestamp|dts|pts|monoton|non-increasing/i.test(l)),
+  };
+}
+
+/** Rewrap streams into a fresh MKV, regenerating timestamps/index and dropping corrupt packets. */
+export function remuxArgs(src: string, out: string) {
+  return ['-hide_banner', '-v', 'error', '-y', '-fflags', '+genpts+discardcorrupt', '-err_detect', 'ignore_err', '-i', src,
+    '-map', '0:v:0', '-map', '0:a?', '-map', '0:s?', '-c', 'copy', '-max_muxing_queue_size', '4096', '-progress', 'pipe:1', '-nostats', out];
+}
+
+const MP4_AUDIO = new Set(['aac', 'mp3', 'ac3', 'eac3', 'opus', 'alac']);
+const REENC_AUDIO = new Set(['flac', 'truehd', 'mlp', 'wavpack', 'tta', 'ape', 'wmapro', 'wmav1', 'wmav2', 'wmalossless', 'cook', 'sipr', 'ra_144', 'ra_288', 'adpcm_ms', 'adpcm_ima_wav']);
+
+export interface EncOpts {
+  enc: Encoder; q: number; src: string; out: string; container: 'mkv' | 'mp4'; width: number; height: number;
+  acodec?: string | null; abitrate?: number | null; achannels?: number | null; audioCodec?: 'aac' | 'opus'; audioTarget?: number;
+  subs?: boolean; ss?: number; t?: number; noAudio?: boolean; videoCopy?: boolean;
+  fps?: number; maxHeight?: number; maxFps?: number; hwdec?: boolean; repair?: boolean; progress?: boolean;
+}
+
+/** Should the audio be re-encoded (incompatible, lossless, or just oversized)? */
+export function audioNeedsReencode(o: Pick<EncOpts, 'acodec' | 'abitrate' | 'container' | 'audioTarget'>) {
+  const ac = o.acodec || '';
+  if (!ac) return false;
+  if (ac.startsWith('pcm_') || REENC_AUDIO.has(ac)) return true;
+  if (o.container === 'mp4' && !MP4_AUDIO.has(ac)) return true;
+  return !!(o.audioTarget && o.abitrate && o.abitrate > o.audioTarget * 1.3);
+}
+
+export function encodeArgs(o: EncOpts) {
   const a = ['-hide_banner', '-v', 'error', '-y'];
+  if (o.repair) a.push('-err_detect', 'ignore_err', '-fflags', '+genpts+discardcorrupt');
+  if (o.hwdec && !o.videoCopy) a.push('-hwaccel', 'auto');
   if (o.ss != null) a.push('-ss', o.ss.toFixed(2));
   a.push('-i', o.src);
   if (o.t != null) a.push('-t', String(o.t));
@@ -139,20 +213,37 @@ export function encodeArgs(o: { enc: Encoder; q: number; src: string; out: strin
   if (!o.noAudio) a.push('-map', '0:a?');
   if (o.container === 'mkv' && o.subs) a.push('-map', '0:s?', '-c:s', 'copy');
   a.push('-map_metadata', '0', '-map_chapters', '0');
-  if (o.width % 2 || o.height % 2) a.push('-vf', 'crop=trunc(iw/2)*2:trunc(ih/2)*2');
-  const q = String(o.q);
-  if (o.enc === 'hevc_amf') a.push('-c:v', 'hevc_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', q, '-qp_p', q, '-pix_fmt', 'nv12');
-  else if (o.enc === 'libx265') a.push('-c:v', 'libx265', '-preset', 'fast', '-crf', q, '-pix_fmt', 'yuv420p', '-x265-params', 'log-level=error');
-  else a.push('-c:v', 'libsvtav1', '-preset', '8', '-crf', q, '-pix_fmt', 'yuv420p10le');
-  if (o.container === 'mp4' && o.enc !== 'libsvtav1') a.push('-tag:v', 'hvc1');
+  if (o.videoCopy) a.push('-c:v', 'copy');
+  else {
+    const H = o.maxHeight && o.height > o.maxHeight ? o.maxHeight - (o.maxHeight % 2) : 0;
+    if (H) a.push('-vf', `scale=-2:${H}`);
+    else if (o.width % 2 || o.height % 2) a.push('-vf', 'crop=trunc(iw/2)*2:trunc(ih/2)*2');
+    if (o.maxFps && o.fps && o.fps > o.maxFps + 0.5) a.push('-fpsmax', String(o.maxFps));
+    const q = String(o.q);
+    if (o.enc === 'hevc_amf') a.push('-c:v', 'hevc_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', q, '-qp_p', q, '-pix_fmt', 'nv12');
+    else if (o.enc === 'libx265') a.push('-c:v', 'libx265', '-preset', 'fast', '-crf', q, '-pix_fmt', 'yuv420p', '-x265-params', 'log-level=error');
+    else a.push('-c:v', 'libsvtav1', '-preset', '8', '-crf', q, '-pix_fmt', 'yuv420p10le');
+    if (o.container === 'mp4' && o.enc !== 'libsvtav1') a.push('-tag:v', 'hvc1');
+  }
   if (!o.noAudio) {
-    const ac = o.acodec || '';
-    const reenc = ac.startsWith('pcm_') || REENC_AUDIO.has(ac) || (o.container === 'mp4' && ac !== '' && !MP4_AUDIO.has(ac));
-    a.push(...(reenc ? ['-c:a', 'aac', '-b:a', '160k'] : ['-c:a', 'copy']));
+    if (audioNeedsReencode(o)) {
+      const br = Math.round((o.audioTarget || 160000) / 1000);
+      a.push('-c:a', o.audioCodec === 'opus' ? 'libopus' : 'aac', '-b:a', `${br}k`);
+      if (o.audioCodec === 'opus') a.push('-mapping_family', '1');
+    } else a.push('-c:a', 'copy');
   }
   if (o.container === 'mp4') a.push('-movflags', '+faststart');
   a.push('-max_muxing_queue_size', '4096');
   if (o.progress) a.push('-progress', 'pipe:1', '-nostats');
   a.push(o.out);
   return a;
+}
+
+/** Browser-playable fragmented MP4 stream starting at t (video copied when the browser can decode it). */
+export function streamArgs(src: string, t: number, codec: string, transcode: boolean) {
+  const copy = !transcode && ['h264', 'hevc', 'av1', 'vp9'].includes(codec);
+  return ['-v', 'error', '-ss', t.toFixed(1), '-i', src, '-map', '0:v:0', '-map', '0:a:0?',
+    ...(copy ? ['-c:v', 'copy', ...(codec === 'hevc' ? ['-tag:v', 'hvc1'] : [])]
+      : ['-c:v', 'h264_amf', '-quality', 'speed', '-rc', 'cqp', '-qp_i', '23', '-qp_p', '23', '-pix_fmt', 'nv12', '-vf', 'scale=-2:min(ih\\,1080)']),
+    '-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'];
 }

@@ -25,6 +25,15 @@ export interface Settings {
   extensions: string[];
   ffmpegPath: string;
   ffprobePath: string;
+  maxHeight: number; // 0 = keep resolution
+  maxFps: number; // 0 = keep frame rate
+  hwDecode: boolean;
+  tailCheck: boolean;
+  learn: boolean;
+  keepDates: boolean;
+  scheduleHardStop: boolean;
+  audioCodec: 'aac' | 'opus';
+  audioKbps: number; // target for stereo; scaled up for surround
 }
 
 export const defaults: Settings = {
@@ -51,7 +60,19 @@ export const defaults: Settings = {
   extensions: ['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'm4v', 'mpg', 'mpeg', 'ts', 'm2ts', 'mts', 'webm', '3gp', 'vob', 'divx', 'ogv', 'asf', 'rm', 'rmvb'],
   ffmpegPath: '',
   ffprobePath: '',
+  maxHeight: 0,
+  maxFps: 0,
+  hwDecode: true,
+  tailCheck: true,
+  learn: true,
+  keepDates: true,
+  scheduleHardStop: false,
+  audioCodec: 'aac',
+  audioKbps: 160,
 };
+
+/** Target audio bitrate (bps) for a given channel count. */
+export const audioTarget = (s: Settings, ch: number) => Math.round(s.audioKbps * 1000 * (ch > 2 ? Math.min(ch, 8) / 2 * 0.75 : 1));
 
 let cache: Settings | null = null;
 export function getSettings(): Settings {

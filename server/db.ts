@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS dupes(grp INTEGER, file_id INTEGER, sim REAL, kind TEXT);
 `);
 
+// migrations for columns added after the first release
+const cols = new Set((db.prepare('PRAGMA table_info(files)').all() as any[]).map((c) => c.name));
+for (const [c, t] of [['health', 'TEXT'], ['health_issue', 'TEXT'], ['fix', 'TEXT'], ['checked', 'INTEGER DEFAULT 0'], ['orig_path', 'TEXT'],
+  ['done_at', 'INTEGER'], ['src_codec', 'TEXT'], ['abitrate', 'INTEGER'], ['achannels', 'INTEGER'], ['audio_lossless', 'INTEGER']])
+  if (!cols.has(c)) db.exec(`ALTER TABLE files ADD COLUMN ${c} ${t}`);
+
 export type Row = Record<string, any>;
 const norm = (v: any) => (v === undefined ? null : typeof v === 'boolean' ? +v : v);
 export const q = {

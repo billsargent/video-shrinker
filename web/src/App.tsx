@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 const api = async (u: string, body?: any) => {
   const r = await fetch('/api' + u, body !== undefined ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : undefined);
@@ -16,97 +16,148 @@ const fmtD = (s?: number | null) => {
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
   return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m ${Math.floor(s % 60)}s`;
 };
+const fmtT = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const pct = (x?: number | null) => (x == null ? '—' : `${(x * 100).toFixed(0)}%`);
-const base = (p: string) => p.split(/[\\/]/).pop();
+const base = (p: string) => p?.split(/[\\/]/).pop();
+const n0 = (x: any) => +x || 0;
+
+type PlayFn = (f: any) => void;
 
 export default function App() {
   const [tab, setTab] = useState('dash');
   const [st, setSt] = useState<any>(null);
+  const [playing, setPlaying] = useState<any>(null);
   useEffect(() => {
     const es = new EventSource('/api/events');
     es.onmessage = (e) => setSt(JSON.parse(e.data));
     es.onerror = () => setSt((s: any) => s && { ...s, offline: true });
     return () => es.close();
   }, []);
-  const tabs = [['dash', 'Dashboard'], ['files', 'Files'], ['dupes', 'Duplicates'], ['settings', 'Settings']];
+  const anyOn = st && Object.values(st.run || {}).some(Boolean);
+  const tabs: [string, string, any?][] = [['dash', 'Dashboard'], ['files', 'Files'], ['health', 'Health', st?.sum?.broken], ['dupes', 'Duplicates'], ['insights', 'Insights'], ['settings', 'Settings']];
   return (
     <div className="app">
       <header>
         <h1>Video Shrinker</h1>
-        <nav>{tabs.map(([k, l]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}</button>)}</nav>
-        <span className={`pill ${!st || st.offline ? 'bad' : st.paused ? 'warn' : 'ok'}`}>
-          {!st || st.offline ? 'server offline' : st.paused ? 'paused' : !st.inSchedule ? 'outside schedule' : 'running'}
+        <nav>{tabs.map(([k, l, badge]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}{badge ? <span className="badge">{badge}</span> : null}</button>)}</nav>
+        <span className={`pill ${!st || st.offline ? 'bad' : !anyOn ? 'warn' : 'ok'}`}>
+          {!st || st.offline ? 'server offline' : !anyOn ? 'idle' : !st.inSchedule ? 'waiting for schedule' : 'working'}
         </span>
       </header>
       <main>
-        {tab === 'dash' && <Dash st={st} />}
-        {tab === 'files' && <Files />}
-        {tab === 'dupes' && <Dupes />}
+        {tab === 'dash' && <Dash st={st} onPlay={setPlaying} />}
+        {tab === 'files' && <Files onPlay={setPlaying} />}
+        {tab === 'health' && <Health onPlay={setPlaying} />}
+        {tab === 'dupes' && <Dupes onPlay={setPlaying} />}
+        {tab === 'insights' && <Insights />}
         {tab === 'settings' && <SettingsView />}
       </main>
+      {playing && <Player f={playing} onClose={() => setPlaying(null)} />}
     </div>
   );
 }
 
-function agg(groups: any[] = []) {
-  const a = { total: 0, bytes: 0, pending: 0, queued: 0, queuedBytes: 0, pred: 0, encoding: 0, done: 0, saved: 0, skipped: 0, failed: 0 };
-  for (const g of groups) {
-    a.total += g.n; a.bytes += g.bytes || 0;
-    if (g.status === 'new' || g.status === 'analyzing') a.pending += g.n;
-    else if (g.status === 'analyzed') { a.queued += g.n; a.queuedBytes += g.bytes || 0; a.pred += g.pred || 0; }
-    else if (g.status === 'encoding') a.encoding += g.n;
-    else if (g.status === 'done') { a.done += g.n; a.saved += g.saved || 0; }
-    else if (g.status === 'skipped') a.skipped += g.n;
-    else if (g.status === 'failed') a.failed += g.n;
-  }
-  return a;
+// ───────────────────────── Dashboard ─────────────────────────
+
+function Progress({ v, max, cls = '' }: { v: number; max: number; cls?: string }) {
+  const p = max ? Math.min(100, (v / max) * 100) : 0;
+  return <div className={`bar ${cls}`}><div style={{ width: `${p}%` }} /></div>;
 }
 
-function Dash({ st }: { st: any }) {
+function Step({ n, title, desc, on, phase, done, total, children, disabled, onAction, actionLabel }: any) {
+  const ctl = (action: string) => api('/control', { action, phase });
+  const complete = total > 0 && done >= total;
+  return (
+    <div className={`step ${on ? 'active' : ''} ${complete ? 'complete' : ''}`}>
+      <div className="stephead"><span className="num">{complete ? '✓' : n}</span><b>{title}</b>{on && <span className="pulse" />}</div>
+      <div className="muted small">{desc}</div>
+      {total != null && <><Progress v={done} max={total} /><div className="small">{n0(done).toLocaleString()} / {n0(total).toLocaleString()}</div></>}
+      <div className="stepbody">{children}</div>
+      {onAction ? <button className="primary" disabled={disabled} onClick={onAction}>{actionLabel}</button>
+        : on ? <button onClick={() => ctl('pause')}>⏸ Pause</button>
+        : <button className="primary" disabled={disabled} onClick={() => ctl('start')}>▶ {complete ? 'Run again' : 'Start'}</button>}
+    </div>
+  );
+}
+
+function Dash({ st, onPlay }: { st: any; onPlay: PlayFn }) {
   const [issues, setIssues] = useState<string[]>([]);
   useEffect(() => { api('/health').then((h) => setIssues(h.issues)).catch(() => {}); }, []);
   if (!st) return <p className="muted">Connecting…</p>;
-  const a = agg(st.groups);
-  const ctl = (action: string) => api('/control', { action });
+  const s = st.sum;
+  const total = n0(s.total), pending = n0(s.pending), ready = n0(s.ready);
+  const encDone = n0(s.done), encQueue = n0(s.toEncode) + n0(s.toTest) + n0(s.toAudio) + n0(s.encoding);
+  const heavy = st.jobs.filter((j: any) => j.kind === 'encode' || j.kind === 'repair');
+  const light = st.jobs.filter((j: any) => j.kind !== 'encode' && j.kind !== 'repair');
   return (
     <>
-      {issues.map((i) => <div key={i} className="pill bad" style={{ display: 'block', marginBottom: 8 }}>⚠ {i}</div>)}
+      {issues.map((i) => <div key={i} className="alert">⚠ {i}</div>)}
       <div className="row">
-        {st.paused ? <button className="primary" onClick={() => ctl('start')}>▶ Start / Resume</button> : <button onClick={() => ctl('pause')}>⏸ Pause (finish current)</button>}
-        <button className="danger" onClick={() => confirm('Cancel running jobs now? They go back to the queue.') && ctl('stop')}>⏹ Stop now</button>
-        <button onClick={() => api('/scan', {})} disabled={st.scanning}>{st.scanning ? 'Scanning…' : '🔍 Scan folders'}</button>
-        {a.failed > 0 && <button onClick={() => api('/retry-failed', {})}>Retry {a.failed} failed</button>}
-        {a.skipped > 0 && <button onClick={() => confirm(`Re-analyze ${a.skipped} skipped files with the current settings?`) && api('/requeue-skipped', {})}>Re-check {a.skipped} skipped</button>}
+        <button className="primary" onClick={() => api('/control', { action: 'start', phase: 'all' })}>▶ Run all steps</button>
+        <button onClick={() => api('/control', { action: 'pause', phase: 'all' })}>⏸ Pause all</button>
+        <button className="danger" onClick={() => confirm('Cancel running jobs now? They go back to the queue.') && api('/control', { action: 'stop' })}>⏹ Stop now</button>
+        {n0(s.failed) > 0 && <button onClick={() => api('/retry-failed', {})}>Retry {s.failed} failed</button>}
+        {n0(s.skipped) > 0 && <button onClick={() => confirm(`Re-analyze ${s.skipped} skipped files with the current settings?`) && api('/requeue-skipped', {})}>Re-check {s.skipped} skipped</button>}
         {st.lowDisk && <span className="pill bad">Low disk space – encoding held</span>}
+        {!st.inSchedule && <span className="pill warn">Outside schedule hours</span>}
       </div>
-      <div className="cards">
-        <Card label="Videos" value={a.total.toLocaleString()} sub={fmtB(a.bytes)} />
-        <Card label="Awaiting analysis" value={a.pending.toLocaleString()} sub={st.toHash ? `${st.toHash.toLocaleString()} to fingerprint` : ''} />
-        <Card label="Queued to shrink" value={a.queued.toLocaleString()} sub={`${fmtB(a.queuedBytes)} · ~${fmtB(a.pred)} saving`} />
-        <Card label="Done" value={a.done.toLocaleString()} sub={`${fmtB(a.saved)} saved`} good />
-        <Card label="Skipped" value={a.skipped.toLocaleString()} sub="not worth it" />
-        <Card label="ETA" value={fmtD(st.eta)} sub={st.encRate ? `${st.encRate.toFixed(1)}× realtime` : 'after first encode'} />
+
+      <div className="pipeline">
+        <Step n={1} title="Load files" desc="Find videos in your folders" done={total} total={undefined}
+          onAction={() => api('/scan', {})} disabled={st.scanning || !st.folders} actionLabel={st.scanning ? `Loading… ${st.scanFound.toLocaleString()}` : '📂 Load files'}>
+          <div className="big">{total.toLocaleString()}</div>
+          <div className="muted small">{fmtB(s.bytes)} · {st.folders} folder{st.folders === 1 ? '' : 's'}</div>
+        </Step>
+        <Step n={2} title="Analyze" desc="Probe, predict savings, detect problems" phase="analyze" on={st.run.analyze} done={total - pending} total={total}>
+          <div className="chips">
+            <span className="chip enc">{n0(s.toEncode)} encode</span><span className="chip test">{n0(s.toTest)} test</span>
+            <span className="chip audio">{n0(s.toAudio)} audio</span><span className="chip skip">{n0(s.skipped)} skip</span>
+            {n0(s.broken) > 0 && <span className="chip bad">{s.broken} problems</span>}
+          </div>
+        </Step>
+        <Step n={3} title="Fingerprint" desc="Keyframe hashes for duplicate detection" phase="hash" on={st.run.hash} done={n0(s.hashed)} total={ready} disabled={!st.dupesOn}>
+          {!st.dupesOn && <div className="muted small">Disabled in settings</div>}
+          {st.buildingDupes && <div className="small">Grouping duplicates…</div>}
+        </Step>
+        <Step n={4} title="Health check" desc="Optional: decode every frame to find hidden corruption (slow)" phase="check" on={st.run.check} done={n0(s.checked)} total={ready} />
+        <Step n={5} title="Encode" desc="Shrink queued files, biggest wins first" phase="encode" on={st.run.encode} done={encDone} total={encDone + encQueue}>
+          <div className="small"><b className="good">{fmtB(s.saved)}</b> saved · ~{fmtB(s.pred)} to go</div>
+          <div className="muted small">ETA {fmtD(st.eta)}{st.encRate ? ` · ${st.encRate.toFixed(1)}× realtime` : ''}</div>
+        </Step>
       </div>
-      <h2>Active jobs</h2>
-      {!st.jobs.length && <p className="muted">Nothing encoding right now.</p>}
-      {st.jobs.map((j: any) => (
-        <div className="job" key={j.id}>
-          <div className="jobhead"><b>{j.name}</b><span className="muted">{j.stage} {j.speed && `· ${j.speed}`} · {fmtD((Date.now() - j.started) / 1000)}</span></div>
-          <div className="bar"><div style={{ width: `${j.pct}%` }} /></div>
-        </div>
-      ))}
-      <h2>Log</h2>
+
+      <h2>Working on</h2>
+      {!st.jobs.length && <p className="muted">Nothing running. Start a step above.</p>}
+      <div className="jobs">
+        {heavy.map((j: any) => (
+          <div className="job big" key={j.id}>
+            <img src={`/api/thumb/${j.id}`} alt="" onError={(e) => (e.currentTarget.style.visibility = 'hidden')} />
+            <div className="jobinfo">
+              <div className="jobhead"><span className={`kind ${j.kind}`}>{j.kind}</span><b className="name" title={j.name}>{j.name}</b></div>
+              <div className="muted small">{j.stage}</div>
+              <Progress v={j.pct} max={100} />
+              <div className="small muted">{j.pct.toFixed(0)}%{j.speed && ` · ${j.speed}`} · {fmtD((Date.now() - j.started) / 1000)}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+      {light.length > 0 && <div className="lightjobs">
+        {light.map((j: any) => (
+          <div className="ljob" key={j.id}><span className={`kind ${j.kind}`}>{j.kind}</span><span className="name">{j.name}</span><span className="muted small">{j.stage}</span><Progress v={j.pct} max={100} cls="thin" /></div>
+        ))}
+      </div>}
+      <h2>Activity</h2>
       <pre className="log">{st.log.slice().reverse().join('\n')}</pre>
     </>
   );
 }
-const Card = ({ label, value, sub, good }: any) => (
-  <div className={`card ${good ? 'good' : ''}`}><div className="muted">{label}</div><div className="big">{value}</div><div className="muted small">{sub}</div></div>
-);
 
-const STATUSES = ['', 'new', 'analyzed', 'encoding', 'done', 'skipped', 'failed'];
-function Files() {
-  const [f, setF] = useState({ status: 'analyzed', q: '', sort: 'priority', dir: 'desc', offset: 0 });
+// ───────────────────────── Files ─────────────────────────
+
+const STATUSES = ['', 'new', 'analyzed', 'encoding', 'done', 'skipped', 'broken', 'failed'];
+const DECISIONS = ['', 'encode', 'sample', 'audio', 'repair'];
+function Files({ onPlay }: { onPlay: PlayFn }) {
+  const [f, setF] = useState({ status: 'analyzed', decision: '', q: '', sort: 'priority', dir: 'desc', offset: 0 });
   const [data, setData] = useState<any>({ rows: [], total: 0 });
   const load = useCallback(() => {
     const p = new URLSearchParams(Object.entries(f).map(([k, v]) => [k, String(v)]));
@@ -119,9 +170,10 @@ function Files() {
     <>
       <div className="row">
         <select value={f.status} onChange={(e) => set({ status: e.target.value })}>{STATUSES.map((s) => <option key={s} value={s}>{s || 'all statuses'}</option>)}</select>
+        <select value={f.decision} onChange={(e) => set({ decision: e.target.value })}>{DECISIONS.map((s) => <option key={s} value={s}>{s || 'any plan'}</option>)}</select>
         <input placeholder="search path…" value={f.q} onChange={(e) => set({ q: e.target.value })} />
         <select value={f.sort} onChange={(e) => set({ sort: e.target.value })}>
-          {['priority', 'size', 'pred_saving', 'bpp', 'duration', 'path', 'updated'].map((s) => <option key={s}>{s}</option>)}
+          {['priority', 'size', 'pred_saving', 'bpp', 'abitrate', 'duration', 'path', 'done_at', 'updated'].map((s) => <option key={s}>{s}</option>)}
         </select>
         <button onClick={() => set({ dir: f.dir === 'asc' ? 'desc' : 'asc' })}>{f.dir === 'asc' ? '↑' : '↓'}</button>
         <span className="muted">{data.total.toLocaleString()} files</span>
@@ -130,21 +182,23 @@ function Files() {
         <button onClick={load}>↻</button>
       </div>
       <table>
-        <thead><tr><th>File</th><th>Codec</th><th>Res</th><th>Length</th><th>Size</th><th>bpp</th><th>Pred.</th><th>Status</th><th>Result / reason</th><th /></tr></thead>
+        <thead><tr><th /><th>File</th><th>Video</th><th>Audio</th><th>Length</th><th>Size</th><th>Pred.</th><th>Status</th><th>Result / reason</th><th /></tr></thead>
         <tbody>
           {data.rows.map((r: any) => (
             <tr key={r.id}>
+              <td><button className="play" title="Play / compare" onClick={() => onPlay(r)}>▶</button></td>
               <td title={r.path} className="name">{base(r.path)}</td>
-              <td>{r.codec}</td>
-              <td>{r.width ? `${r.width}×${r.height}` : ''}</td>
+              <td className="small">{r.codec} {r.width ? `${r.width}×${r.height}` : ''} <span className="muted">{r.bpp ? r.bpp.toFixed(3) + ' bpp' : ''}</span></td>
+              <td className={`small ${r.audio_lossless || r.abitrate > 400000 ? 'warnc' : ''}`}>{r.acodec ? `${r.acodec} ${Math.round(r.abitrate / 1000)}k${r.achannels > 2 ? ` ${r.achannels}ch` : ''}` : '—'}</td>
               <td>{fmtD(r.duration)}</td>
               <td>{fmtB(r.size)}</td>
-              <td>{r.bpp?.toFixed(3)}</td>
               <td>{pct(r.pred_saving)}</td>
-              <td><span className={`tag ${r.status}`}>{r.status}{r.decision === 'sample' && r.status === 'analyzed' ? ' (test)' : ''}</span></td>
-              <td className="small">{r.status === 'done' ? `${fmtB(r.orig_size)} → ${fmtB(r.new_size)} · ${r.encoder} q${r.quality}${r.vmaf ? ` · VMAF ${r.vmaf.toFixed(1)}` : ''}` : r.error || r.reason}</td>
+              <td><span className={`tag ${r.status}`}>{r.status}{r.status === 'analyzed' && r.decision !== 'encode' ? ` · ${r.decision}` : ''}</span></td>
+              <td className="small">{r.status === 'done'
+                ? `${fmtB(r.orig_size)} → ${fmtB(r.new_size)} (−${pct(1 - r.new_size / r.orig_size)}) · ${r.encoder}${r.quality ? ` q${r.quality}` : ''}${r.vmaf ? ` · VMAF ${r.vmaf.toFixed(1)}` : ''}`
+                : r.error || r.health_issue || r.reason}</td>
               <td className="acts">
-                <button title="Force encode" onClick={() => act(r.id, 'encode')}>▶</button>
+                <button title="Force encode" onClick={() => act(r.id, 'encode')}>⚡</button>
                 <button title="Skip" onClick={() => act(r.id, 'skip')}>✕</button>
                 <button title="Re-analyze" onClick={() => act(r.id, 'reanalyze')}>↻</button>
                 <button title="Show in Explorer" onClick={() => api(`/reveal/${r.id}`, {})}>📂</button>
@@ -157,7 +211,54 @@ function Files() {
   );
 }
 
-function Dupes() {
+// ───────────────────────── Health ─────────────────────────
+
+const FIX_LABEL: Record<string, string> = { remux: 'Rebuild container (fast, lossless)', reencode: 'Re-encode with error concealment', none: 'Not repairable here' };
+function Health({ onPlay }: { onPlay: PlayFn }) {
+  const [rows, setRows] = useState<any[] | null>(null);
+  const load = () => api('/files?status=broken&limit=500&sort=size').then((d) => setRows(d.rows));
+  useEffect(() => { load(); const t = setInterval(load, 5000); return () => clearInterval(t); }, []);
+  if (!rows) return <p className="muted">Loading…</p>;
+  const fixable = rows.filter((r) => r.fix === 'remux' || r.fix === 'reencode');
+  const repair = async (ids: number[] | 'all', fix?: string) => { await api('/repair', { ids, fix }); load(); };
+  const remove = async (ids: number[]) => { if (!confirm(`Remove ${ids.length} file(s)? (Recycle Bin / move folder per settings)`)) return; const r = await api('/remove', { ids }); if (r.errors.length) alert(r.errors.join('\n')); load(); };
+  return (
+    <>
+      <p className="muted">Problems are found during <b>Analyze</b> (can't open, missing index, truncated end) and the optional <b>Health check</b> (decode errors).
+        Repairs run on the encode slot and replace the file using your “originals” setting.</p>
+      <div className="row">
+        <span>{rows.length} problem files · {fixable.length} repairable</span>
+        {fixable.length > 0 && <button className="primary" onClick={() => repair('all')}>🛠 Repair all repairable</button>}
+        {rows.some((r) => r.health === 'junk') && <button className="danger" onClick={() => remove(rows.filter((r) => r.health === 'junk').map((r) => r.id))}>Remove all junk</button>}
+      </div>
+      {!rows.length && <p className="muted">No problems found. 🎉</p>}
+      <table>
+        <thead><tr><th /><th>File</th><th>Size</th><th>Problem</th><th>Suggested fix</th><th /></tr></thead>
+        <tbody>{rows.map((r) => (
+          <tr key={r.id}>
+            <td>{r.width ? <button className="play" onClick={() => onPlay(r)}>▶</button> : null}</td>
+            <td className="name" title={r.path}>{base(r.path)}</td>
+            <td>{fmtB(r.size)}</td>
+            <td className="small"><span className={`tag ${r.health === 'junk' ? 'failed' : 'broken'}`}>{r.health}</span> {r.health_issue}</td>
+            <td className="small">{FIX_LABEL[r.fix] || '—'}</td>
+            <td className="acts">
+              {r.fix !== 'none' && <button title={FIX_LABEL[r.fix]} onClick={() => repair([r.id])}>🛠 Repair</button>}
+              <button title="Try remux" onClick={() => repair([r.id], 'remux')}>remux</button>
+              <button title="Try re-encode" onClick={() => repair([r.id], 'reencode')}>re-encode</button>
+              <button title="Ignore" onClick={async () => { await api(`/files/${r.id}`, { action: 'ignore' }); load(); }}>ignore</button>
+              <button className="danger" onClick={() => remove([r.id])}>remove</button>
+              <button onClick={() => api(`/reveal/${r.id}`, {})}>📂</button>
+            </td>
+          </tr>
+        ))}</tbody>
+      </table>
+    </>
+  );
+}
+
+// ───────────────────────── Duplicates ─────────────────────────
+
+function Dupes({ onPlay }: { onPlay: PlayFn }) {
   const [groups, setGroups] = useState<any[] | null>(null);
   const load = () => api('/dupes').then(setGroups);
   useEffect(() => { load(); }, []);
@@ -168,22 +269,32 @@ function Dupes() {
     if (r.errors.length) alert(r.errors.join('\n'));
     load();
   };
+  const auto = async (mode: 'exact' | 'all') => {
+    const plan = await api('/dupes/auto', { mode, dryRun: true });
+    if (!plan.files) return alert('Nothing to resolve.');
+    if (!confirm(`Auto-resolve ${plan.groups} ${mode === 'exact' ? 'exact-copy ' : ''}groups?\nKeeps the highest resolution → longest → highest bitrate copy and removes ${plan.files} files (${fmtB(plan.bytes)}).`)) return;
+    const r = await api('/dupes/auto', { mode });
+    if (r.errors.length) alert(r.errors.join('\n'));
+    load();
+  };
   if (!groups) return <p className="muted">Loading…</p>;
   const waste = groups.reduce((a, g) => a + g.waste, 0);
   return (
     <>
       <div className="row">
-        <span>{groups.length} groups · {fmtB(waste)} reclaimable</span>
+        <span>{groups.length} groups · <b>{fmtB(waste)}</b> reclaimable</span>
         <button onClick={async () => { await api('/dupes/rebuild', {}); load(); }}>Rebuild now</button>
+        <button onClick={() => auto('exact')}>Auto-resolve exact copies</button>
+        <button className="danger" onClick={() => auto('all')}>Auto-resolve all</button>
       </div>
-      {!groups.length && <p className="muted">No duplicates found yet. Fingerprinting runs after analysis (enable “duplicates” in Settings).</p>}
+      {!groups.length && <p className="muted">No duplicates found yet. Run the <b>Fingerprint</b> step on the dashboard.</p>}
       {groups.slice(0, 200).map((g, i) => (
         <div className="dgroup" key={i}>
           <div className="muted small">Reclaimable {fmtB(g.waste)}</div>
           <div className="dfiles">
             {g.files.map((f: any) => (
               <div className="dfile" key={f.id}>
-                <img loading="lazy" src={`/api/thumb/${f.id}`} alt="" />
+                <div className="thumbwrap" onClick={() => onPlay(f)}><img loading="lazy" src={`/api/thumb/${f.id}`} alt="" /><span className="overplay">▶</span></div>
                 <div className="name" title={f.path}>{base(f.path)}</div>
                 <div className="small muted">{f.width}×{f.height} · {f.codec} · {fmtD(f.duration)} · {fmtB(f.size)}</div>
                 <div className="small">{f.kind === 'exact' ? 'exact copy' : `${pct(f.sim)} match`}</div>
@@ -196,6 +307,155 @@ function Dupes() {
     </>
   );
 }
+
+// ───────────────────────── Insights ─────────────────────────
+
+function HBars({ rows, label, value, fmt, sub }: { rows: any[]; label: (r: any) => string; value: (r: any) => number; fmt: (v: number) => string; sub?: (r: any) => string }) {
+  const max = Math.max(1, ...rows.map(value));
+  return <div className="hbars">{rows.map((r, i) => (
+    <div className="hbar" key={i}><div className="hl" title={label(r)}>{label(r)}</div><div className="ht"><div style={{ width: `${(value(r) / max) * 100}%` }} /></div><div className="hv">{fmt(value(r))}{sub && <span className="muted small"> {sub(r)}</span>}</div></div>
+  ))}</div>;
+}
+
+function Insights() {
+  const [d, setD] = useState<any>(null);
+  useEffect(() => { api('/insights').then(setD); }, []);
+  if (!d) return <p className="muted">Loading…</p>;
+  const hist = d.history.slice(-30);
+  const max = Math.max(1, ...hist.map((h: any) => h.saved));
+  let cum = 0;
+  const total = d.history.reduce((a: number, h: any) => a + h.saved, 0);
+  return (
+    <div className="insights">
+      <section className="card wide">
+        <h3>Space saved per day <span className="muted small">· total {fmtB(total)}</span></h3>
+        {!hist.length ? <p className="muted">No encodes yet.</p> : (
+          <svg viewBox={`0 0 ${hist.length * 24} 140`} className="chart" preserveAspectRatio="none">
+            {hist.map((h: any, i: number) => {
+              const bh = (h.saved / max) * 110; cum += h.saved;
+              return <g key={i}><rect x={i * 24 + 3} y={120 - bh} width={18} height={bh} rx={3} className="barfill"><title>{`${h.d}: ${fmtB(h.saved)} (${h.n} files)`}</title></rect>
+                <text x={i * 24 + 12} y={135} className="axis" textAnchor="middle">{h.d.slice(8)}</text></g>;
+            })}
+          </svg>
+        )}
+      </section>
+      <section className="card">
+        <h3>Library by source codec</h3>
+        <HBars rows={d.codecs} label={(r) => r.codec} value={(r) => r.bytes} fmt={fmtB} sub={(r) => `${r.n} files${r.saved ? ` · −${fmtB(r.saved)}` : ''}`} />
+      </section>
+      <section className="card">
+        <h3>Why files were skipped</h3>
+        <HBars rows={d.reasons} label={(r) => r.r} value={(r) => r.n} fmt={(v) => v.toLocaleString()} />
+      </section>
+      <section className="card">
+        <h3>Top folders by space saved</h3>
+        {!d.folders.length ? <p className="muted">No encodes yet.</p> : <HBars rows={d.folders} label={(r) => r.dir} value={(r) => r.saved} fmt={fmtB} sub={(r) => `${r.n} · −${pct(r.saved / r.orig)}`} />}
+      </section>
+      <section className="card">
+        <h3>Oversized audio</h3>
+        <p><b>{n0(d.audio?.n).toLocaleString()}</b> files have lossless or &gt;320 kbps audio, about <b>{fmtB(d.audio?.bytes)}</b> of audio data.</p>
+        <p className="muted small">These are re-encoded to your audio target when they're encoded, or get a fast audio-only job when the video is already efficient.</p>
+      </section>
+      <section className="card">
+        <h3>Prediction learning</h3>
+        {!d.calib.length ? <p className="muted small">Needs 10+ finished encodes per source codec. Predictions are then scaled by how real results compared.</p>
+          : <table><thead><tr><th>Codec</th><th>Results</th><th>Correction</th></tr></thead><tbody>{d.calib.map((c: any) => <tr key={c.codec}><td>{c.codec}</td><td>{c.n}</td><td>×{c.factor.toFixed(2)}</td></tr>)}</tbody></table>}
+      </section>
+    </div>
+  );
+}
+
+// ───────────────────────── Player ─────────────────────────
+
+function SeekBar({ duration, cur, onSeek }: { duration: number; cur: number; onSeek: (t: number) => void }) {
+  const [drag, setDrag] = useState<number | null>(null);
+  const v = drag ?? cur;
+  const commit = () => { if (drag != null) { onSeek(drag); setDrag(null); } };
+  return (
+    <div className="seek">
+      <span className="small">{fmtT(v)}</span>
+      <input type="range" min={0} max={Math.max(1, duration)} step={0.5} value={v} onChange={(e) => setDrag(+e.target.value)} onPointerUp={commit} onKeyUp={commit} />
+      <span className="small muted">{fmtT(duration)}</span>
+    </div>
+  );
+}
+
+function Vid({ src, vref, onTime, muted, label }: { src: string; vref?: any; onTime?: (t: number) => void; muted?: boolean; label?: string }) {
+  const [tc, setTc] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const s = src + (tc ? '&transcode=1' : '');
+  return (
+    <div className="vid">
+      {label && <div className="vlabel">{label}{tc && <span className="muted"> · transcoded preview</span>}</div>}
+      {failed ? <div className="muted vfail">Can't play this file in the browser.</div>
+        : <video key={s} ref={vref} src={s} autoPlay muted={muted} controls controlsList="noplaybackrate" disablePictureInPicture
+            onTimeUpdate={(e) => onTime?.(e.currentTarget.currentTime)} onError={() => (tc ? setFailed(true) : setTc(true))} />}
+    </div>
+  );
+}
+
+function Player({ f, onClose }: { f: any; onClose: () => void }) {
+  const hasOrig = !!f.orig_path;
+  const [mode, setMode] = useState<'play' | 'side' | 'frame'>('play');
+  const [which, setWhich] = useState('cur');
+  const [t0, setT0] = useState(0);
+  const [cur, setCur] = useState(0);
+  const a = useRef<HTMLVideoElement>(null), b = useRef<HTMLVideoElement>(null);
+  const dur = f.duration || 0;
+  useEffect(() => { const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose(); addEventListener('keydown', k); return () => removeEventListener('keydown', k); }, []);
+  const seek = (t: number) => { setT0(t); setCur(t); };
+  const src = (w: string) => `/api/stream/${f.id}?which=${w}&t=${t0.toFixed(1)}`;
+  const togglePlay = () => { const v = a.current; if (!v) return; const play = v.paused; for (const x of [a.current, b.current]) if (x) play ? x.play() : x.pause(); };
+  return (
+    <div className="modal" onClick={onClose}>
+      <div className="modalbox" onClick={(e) => e.stopPropagation()}>
+        <div className="row">
+          <b className="name grow" title={f.path}>{base(f.path)}</b>
+          <button className={mode === 'play' ? 'on' : ''} onClick={() => setMode('play')}>Play</button>
+          <button className={mode === 'side' ? 'on' : ''} disabled={!hasOrig} onClick={() => setMode('side')}>Side by side</button>
+          <button className={mode === 'frame' ? 'on' : ''} disabled={!hasOrig} onClick={() => setMode('frame')}>Frame compare</button>
+          <button onClick={onClose}>✕</button>
+        </div>
+        {f.status === 'done' && !hasOrig && <p className="muted small">Comparison needs the original, which is only kept when “Move original to folder” is selected in Settings.</p>}
+        {mode === 'play' && <>
+          {hasOrig && <div className="row"><button className={which === 'cur' ? 'on' : ''} onClick={() => setWhich('cur')}>Encoded</button><button className={which === 'orig' ? 'on' : ''} onClick={() => setWhich('orig')}>Original</button></div>}
+          <Vid src={src(which)} vref={a} onTime={(t) => setCur(t0 + t)} />
+          <SeekBar duration={dur} cur={cur} onSeek={seek} />
+        </>}
+        {mode === 'side' && <>
+          <div className="sbs">
+            <Vid label={`Original · ${fmtB(f.orig_size)}`} src={src('orig')} vref={b} muted />
+            <Vid label={`Encoded · ${fmtB(f.new_size || f.size)}`} src={src('cur')} vref={a} onTime={(t) => setCur(t0 + t)} />
+          </div>
+          <div className="row"><button onClick={togglePlay}>⏯ Play / pause both</button></div>
+          <SeekBar duration={dur} cur={cur} onSeek={seek} />
+        </>}
+        {mode === 'frame' && <FrameCompare f={f} />}
+        <div className="muted small">{f.codec} {f.width}×{f.height} · {fmtD(dur)} · {fmtB(f.size)}{f.vmaf ? ` · VMAF ${f.vmaf.toFixed(1)}` : ''}</div>
+      </div>
+    </div>
+  );
+}
+
+function FrameCompare({ f }: { f: any }) {
+  const [t, setT] = useState(Math.round((f.duration || 10) * 0.3));
+  const [pos, setPos] = useState(50);
+  const [zoom, setZoom] = useState(false);
+  return (
+    <>
+      <div className={`wipe ${zoom ? 'zoom' : ''}`} onClick={() => setZoom(!zoom)}>
+        <img src={`/api/frame/${f.id}?which=orig&t=${t}`} alt="original" />
+        <img src={`/api/frame/${f.id}?which=cur&t=${t}`} alt="encoded" style={{ clipPath: `inset(0 0 0 ${pos}%)` }} />
+        <div className="wipeline" style={{ left: `${pos}%` }} />
+        <span className="wl l">Original</span><span className="wl r">Encoded</span>
+      </div>
+      <div className="row"><span className="small">Wipe</span><input type="range" min={0} max={100} value={pos} onChange={(e) => setPos(+e.target.value)} className="grow" /><span className="muted small">click image to zoom 2×</span></div>
+      <SeekBar duration={f.duration || 0} cur={t} onSeek={(x) => setT(Math.round(x))} />
+    </>
+  );
+}
+
+// ───────────────────────── Settings ─────────────────────────
 
 function PathInput({ value, onChange, kind = 'folder', title, placeholder }: { value: string; onChange: (v: string) => void; kind?: 'folder' | 'file'; title: string; placeholder?: string }) {
   const [busy, setBusy] = useState(false);
@@ -218,7 +478,8 @@ function SettingsView() {
   if (!s) return <p className="muted">Loading…</p>;
   const set = (k: string, v: any) => { setS({ ...s, [k]: v }); setSaved(false); };
   const num = (k: string, step = 1) => <input type="number" step={step} value={s[k]} onChange={(e) => set(k, +e.target.value)} />;
-  const chk = (k: string) => <input type="checkbox" checked={s[k]} onChange={(e) => set(k, e.target.checked)} />;
+  const chk = (k: string) => <input type="checkbox" checked={!!s[k]} onChange={(e) => set(k, e.target.checked)} />;
+  const sel = (k: string, opts: [any, string][]) => <select value={s[k]} onChange={(e) => set(k, isNaN(+e.target.value) ? e.target.value : +e.target.value)}>{opts.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>;
   const save = async () => { setS(await api('/settings', s)); setSaved(true); };
   return (
     <div className="settings">
@@ -231,7 +492,7 @@ function SettingsView() {
         ))}
         <div><button onClick={async () => { const r = await api('/pick', { kind: 'folder', title: 'Add a folder of videos' }); if (r.path && !s.folders.includes(r.path)) set('folders', [...s.folders, r.path]); }}>+ Add folder…</button></div>
       </fieldset>
-      <fieldset><legend>Encoding</legend>
+      <fieldset><legend>Video</legend>
         <label>Encoder<select value={s.encoder} onChange={(e) => set('encoder', e.target.value)}>
           <option value="hevc_amf">HEVC – AMD GPU (fast)</option><option value="libx265">HEVC – x265 CPU (smaller, slower)</option><option value="libsvtav1">AV1 – SVT CPU (smallest, slowest)</option>
         </select></label>
@@ -239,28 +500,39 @@ function SettingsView() {
           <label key={e}>Quality {e} <span className="muted small">(lower = better/larger)</span>
             <input type="number" value={s.quality[e]} onChange={(ev) => set('quality', { ...s.quality, [e]: +ev.target.value })} /></label>
         ))}
-        <label>Container<select value={s.container} onChange={(e) => set('container', e.target.value)}><option value="mkv">MKV (keeps subtitles)</option><option value="mp4">MP4</option></select></label>
+        <label>Downscale to at most{sel('maxHeight', [[0, 'Keep resolution'], [2160, '2160p'], [1440, '1440p'], [1080, '1080p'], [720, '720p'], [480, '480p']])}</label>
+        <label>Cap frame rate at{sel('maxFps', [[0, 'Keep frame rate'], [60, '60 fps'], [30, '30 fps'], [25, '25 fps'], [24, '24 fps']])}</label>
+        <label>{chk('hwDecode')} Use GPU for decoding too (faster, less CPU; falls back automatically)</label>
+        <label>Container{sel('container', [['mkv', 'MKV (keeps subtitles)'], ['mp4', 'MP4']])}</label>
         <label>Minimum saving to keep result (%)<input type="number" value={Math.round(s.minSaving * 100)} onChange={(e) => set('minSaving', +e.target.value / 100)} /></label>
         <label>Ignore files smaller than (MB){num('minSizeMB')}</label>
       </fieldset>
-      <fieldset><legend>Smart sampling</legend>
+      <fieldset><legend>Audio</legend>
+        <label>Re-encode lossless / oversized audio to{sel('audioCodec', [['aac', 'AAC (most compatible)'], ['opus', 'Opus (smaller, MKV recommended)']])}</label>
+        <label>Target bitrate for stereo (kbps) <span className="muted small">— surround scales up; tracks above 1.3× this are shrunk</span>{num('audioKbps', 16)}</label>
+      </fieldset>
+      <fieldset><legend>Smart analysis</legend>
         <label>{chk('useSampling')} Test-encode borderline files and check quality with VMAF</label>
         <label>VMAF target (90 = fine, 95 = near-identical){num('vmafTarget')}</label>
         <label>{chk('tryX265')} Also try x265 on borderline files and use whichever is smaller</label>
+        <label>{chk('learn')} Learn from finished encodes to improve predictions</label>
+        <label>{chk('tailCheck')} Check the end of every file for truncation during analysis</label>
       </fieldset>
       <fieldset><legend>Originals</legend>
-        <label>After a successful encode<select value={s.originals} onChange={(e) => set('originals', e.target.value)}>
-          <option value="recycle">Send original to Recycle Bin</option><option value="move">Move original to folder</option><option value="replace">Replace (delete original)</option>
-        </select></label>
+        <label>After a successful encode or repair{sel('originals', [['recycle', 'Send original to Recycle Bin'], ['move', 'Move original to folder (enables before/after compare)'], ['replace', 'Replace (delete original)']])}</label>
         {s.originals === 'move' && <label>Move originals to<PathInput value={s.moveDir} title="Choose where to move originals" onChange={(v) => set('moveDir', v)} /></label>}
+        {s.originals === 'recycle' && <p className="muted small">Note: on network drives Windows may delete instead of recycling.</p>}
+        <label>{chk('keepDates')} Keep the original file's modified date on the new file</label>
       </fieldset>
       <fieldset><legend>Performance & schedule</legend>
         <label>Simultaneous encodes{num('encodeConcurrency')}</label>
-        <label>Simultaneous analysis jobs{num('analyzeConcurrency')}</label>
-        <label>{chk('waitForAnalysis')} Wait until all files are analyzed before encoding (best ordering)</label>
+        <label>Simultaneous analysis / fingerprint / check jobs{num('analyzeConcurrency')}</label>
         <label>Keep at least this much free disk (GB){num('minFreeGB')}</label>
         <label>{chk('scheduleOn')} Only run between hours</label>
-        {s.scheduleOn && <div className="row">{num('scheduleStart')} to {num('scheduleEnd')} <span className="muted small">(24h, e.g. 22 → 7)</span></div>}
+        {s.scheduleOn && <>
+          <div className="row">{num('scheduleStart')} to {num('scheduleEnd')} <span className="muted small">(24h, e.g. 22 → 7)</span></div>
+          <label>{chk('scheduleHardStop')} Cancel running jobs when the window ends (they resume next window)</label>
+        </>}
       </fieldset>
       <fieldset><legend>Duplicates</legend>
         <label>{chk('dupes')} Fingerprint videos to find duplicates</label>
@@ -271,7 +543,7 @@ function SettingsView() {
         <label>ffprobe.exe <span className="muted small">(blank = use PATH)</span><PathInput kind="file" value={s.ffprobePath} placeholder="ffprobe" title="Locate ffprobe.exe" onChange={(v) => set('ffprobePath', v)} /></label>
       </fieldset>
       <label>Extensions<input value={s.extensions.join(', ')} onChange={(e) => set('extensions', e.target.value.split(/[,\s]+/).filter(Boolean))} /></label>
-      <div className="row"><button className="primary" onClick={save}>Save settings</button>{saved && <span className="pill ok">saved</span>}</div>
+      <div className="row savebar"><button className="primary" onClick={save}>Save settings</button>{saved && <span className="pill ok">saved</span>}</div>
     </div>
   );
 }

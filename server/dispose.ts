@@ -5,13 +5,13 @@ import { run } from './ff.js';
 import type { Settings } from './settings.js';
 
 /** Get rid of an original: Recycle Bin, move to an archive folder (keeping structure), or delete. */
-export async function dispose(file: string, mode: 'recycle' | 'move' | 'delete', s: Settings) {
+export async function dispose(file: string, mode: 'recycle' | 'move' | 'delete', s: Settings): Promise<string | null> {
   if (mode === 'recycle') {
     const r = await run('powershell', ['-NoProfile', '-NonInteractive', '-Command',
       "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:VR_FILE,'OnlyErrorDialogs','SendToRecycleBin')"],
       { env: { ...process.env, VR_FILE: file } });
     if (r.code || fs.existsSync(file)) throw new Error('recycle failed: ' + r.stderr.trim().slice(-200));
-    return;
+    return null;
   }
   if (mode === 'move') {
     if (!s.moveDir) throw new Error('No "move originals" folder set');
@@ -27,7 +27,8 @@ export async function dispose(file: string, mode: 'recycle' | 'move' | 'delete',
       await fsp.copyFile(file, dest);
       await fsp.unlink(file);
     }
-    return;
+    return dest;
   }
   await fsp.unlink(file);
+  return null;
 }

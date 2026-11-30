@@ -8,6 +8,7 @@ const pc = (x: number) => {
 };
 
 /** Fraction of A's frames that have a near-identical frame (<=10 bits) somewhere in B. */
+/** Fraction of A's frames that have a near-identical frame (<=10 bits) somewhere in B. */
 function contain(a: Uint32Array, b: Uint32Array) {
   let m = 0;
   for (let i = 0; i < a.length; i += 2) {
@@ -25,7 +26,7 @@ function bandKeys(a: Uint32Array) {
   return s;
 }
 
-export function buildDupes() {
+export async function buildDupes() {
   const thr = getSettings().dupeThreshold;
   const rows = q.all("SELECT id,size,qhash,hashes FROM files WHERE status NOT IN ('failed')");
   const parent = new Map<number, number>();
@@ -60,7 +61,9 @@ export function buildDupes() {
     for (const k of ks) { let l = idx.get(k); if (!l) idx.set(k, (l = [])); l.push(id); }
   }
   const done = new Set<string>();
+  let k = 0;
   for (const [id, a] of H) {
+    if ((++k & 31) === 0) await new Promise((r) => setImmediate(r)); // keep the server responsive
     const cnt = new Map<number, number>();
     for (const k of keys.get(id)!) {
       const l = idx.get(k)!;
@@ -86,4 +89,21 @@ export function buildDupes() {
     for (const m of groups.values()) if (m.length > 1) { n++; for (const id of m) q.run('INSERT INTO dupes VALUES(?,?,?,?)', n, id, sim.get(id) ?? 0, kind.get(id) ?? 'similar'); }
   });
   return n;
+}
+
+/** Pick which file to keep in each group: highest resolution, then longest, then highest bitrate, then largest. */
+export function autoPlan(mode: 'exact' | 'all') {
+  const rows = q.all(`SELECT d.grp,d.kind,f.id,f.size,f.width,f.height,f.duration,f.bitrate,f.status FROM dupes d JOIN files f ON f.id=d.file_id`);
+  const groups = new Map<number, any[]>();
+  for (const r of rows) { let g = groups.get(r.grp); if (!g) groups.set(r.grp, (g = [])); g.push(r); }
+  const remove: number[] = [];
+  let bytes = 0, n = 0;
+  for (const g of groups.values()) {
+    if (g.length < 2 || (mode === 'exact' && g.some((f) => f.kind !== 'exact'))) continue;
+    if (g.some((f) => f.status === 'encoding' || f.status === 'analyzing')) continue;
+    g.sort((a, b) => (b.width * b.height - a.width * a.height) || (b.duration - a.duration) || (b.bitrate - a.bitrate) || (b.size - a.size));
+    n++;
+    for (const f of g.slice(1)) { remove.push(f.id); bytes += f.size; }
+  }
+  return { groups: n, remove, bytes };
 }
