@@ -99,6 +99,14 @@ export function getSettings(): Settings {
 }
 export function saveSettings(p: Partial<Settings>) {
   cache = { ...getSettings(), ...p };
+  // Guard numeric fields against blank/NaN inputs (e.g. concurrency 0 would silently halt everything).
+  const c = cache!, int = (v: any, min: number, max: number, def: number) => (Number.isFinite(+v) ? Math.min(max, Math.max(min, Math.round(+v))) : def);
+  c.encodeConcurrency = int(c.encodeConcurrency, 1, 8, 1);
+  c.analyzeConcurrency = int(c.analyzeConcurrency, 1, 16, 4);
+  c.scheduleStart = int(c.scheduleStart, 0, 23, 22);
+  c.scheduleEnd = int(c.scheduleEnd, 0, 23, 7);
+  c.minSaving = Number.isFinite(+c.minSaving) ? Math.min(0.9, Math.max(0, +c.minSaving)) : 0.15;
+  c.audioKbps = int(c.audioKbps, 32, 640, 160);
   q.run("INSERT INTO kv(k,v) VALUES('settings',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", JSON.stringify(cache));
   return cache;
 }

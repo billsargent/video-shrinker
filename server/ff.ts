@@ -163,8 +163,13 @@ export async function frameAt(src: string, t: number, w: number, h: number, out:
 
 /** Can we decode frames near the end? Catches truncated downloads/copies cheaply. */
 export async function tailCheck(file: string, dur: number) {
-  const r = await run(BIN.ffmpeg, ['-v', 'error', '-ss', Math.max(0, dur - 4).toFixed(2), '-i', file, '-map', '0:v:0', '-frames:v', '3', '-f', 'framecrc', '-']);
-  return r.stdout.toString().split('\n').some((l) => l && !l.startsWith('#'));
+  const at = async (t: number) => {
+    const r = await run(BIN.ffmpeg, ['-v', 'error', '-ss', Math.max(0, t).toFixed(2), '-i', file, '-map', '0:v:0', '-frames:v', '3', '-f', 'framecrc', '-']);
+    return r.stdout.toString().split('\n').some((l) => l && !l.startsWith('#'));
+  };
+  // The video track often ends a few seconds before the container duration (trailing audio), so a miss near
+  // the very end isn't proof of truncation – confirm a bit earlier before flagging the file.
+  return (await at(dur - 4)) || (await at(dur - 30)) || (await at(dur * 0.9));
 }
 
 /** Full decode of the file, collecting decoder/demuxer errors. */

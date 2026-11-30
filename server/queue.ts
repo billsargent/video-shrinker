@@ -35,6 +35,14 @@ async function cleanupTmp() {
   for (const r of q.all('SELECT id,path,tmp_path FROM files WHERE tmp_path IS NOT NULL')) {
     const bak = r.path + '.vrbak';
     if (!fs.existsSync(r.path) && fs.existsSync(bak)) { await fsp.rename(bak, r.path).catch(() => {}); log(`Restored original from backup: ${r.path}`); }
+    else if (!fs.existsSync(r.path) && r.tmp_path.endsWith('.vrnew') && fs.existsSync(r.tmp_path)) {
+      // Crashed after the original was disposed but before the final rename: the finished encode is the only copy – promote it.
+      const fin = r.tmp_path.slice(0, -6);
+      await fsp.rename(r.tmp_path, fin).catch(() => {});
+      update(r.id, { tmp_path: null, status: 'new', path: fin, encoded_by_us: 1 });
+      log(`Recovered finished encode: ${fin}`);
+      continue;
+    }
     await fsp.rm(r.tmp_path, { force: true }).catch(() => {});
     update(r.id, { tmp_path: null });
   }
@@ -71,7 +79,8 @@ export function requeueSkipped() {
 export function inSchedule(s: Settings) {
   if (!s.scheduleOn) return true;
   const h = new Date().getHours();
-  return s.scheduleStart <= s.scheduleEnd ? h >= s.scheduleStart && h < s.scheduleEnd : h >= s.scheduleStart || h < s.scheduleEnd;
+  if (s.scheduleStart === s.scheduleEnd) return true; // same hour = no restriction
+  return s.scheduleStart < s.scheduleEnd ? h >= s.scheduleStart && h < s.scheduleEnd : h >= s.scheduleStart || h < s.scheduleEnd;
 }
 function freeGB(dir: string) {
   try { const st = fs.statfsSync(dir); return (st.bavail * st.bsize) / 1e9; } catch { return Infinity; }
@@ -160,7 +169,7 @@ async function analyze(r: Row, alive: () => boolean, job: Job) {
     const sc = score(p, st.size, s, !!r.encoded_by_us);
     if (!alive()) return;
     update(r.id, { ...base, bpp: sc.bpp, pred_saving: sc.pred, priority: sc.priority, decision: sc.decision, reason: sc.reason, error: null,
-      health: r.health === 'repaired' ? 'repaired' : null, status: sc.decision === 'skip' ? 'skipped' : 'analyzed' });
+      health: r.health === 'repaired' ? 'repaired' : null, fix: null, health_issue: r.health === 'repaired' ? r.health_issue : null, status: sc.decision === 'skip' ? 'skipped' : 'analyzed' });
   } catch (e) {
     if (alive()) update(r.id, { status: 'failed', decision: 'skip', error: errMsg(e) });
   }
@@ -208,22 +217,27 @@ async function encodeWithRetries(r: Row, o: EncOpts, job: Job, alive: () => bool
   throw new Error(err || 'ffmpeg failed');
 }
 
-async function finalize(orig: string, tmp: string, ext: string, s: Settings) {
+async function finalize(id: number, orig: string, tmp: string, ext: string, s: Settings) {
   const st = await fsp.stat(orig);
   const dir = path.dirname(orig), base = path.basename(orig, path.extname(orig));
   let target = path.join(dir, base + ext);
   const same = target.toLowerCase() === orig.toLowerCase();
   if (!same) for (let i = 1; fs.existsSync(target); i++) target = path.join(dir, `${base} (${i})${ext}`);
+  // 1) Stage the new file next to the original first (this is the slow cross-drive copy when encoding in scratch).
+  //    Nothing has happened to the original yet, so any failure here is harmless.
+  const staged = target + '.vrnew';
+  await moveFile(tmp, staged);
+  update(id, { tmp_path: staged });
+  // 2) Only now touch the original, then a same-folder rename (instant) puts the new file in place.
   let origPath: string | null = null;
   if (s.originals === 'replace') {
-    // Never delete the original before the new file is in place: park it as a backup first.
     const bak = orig + '.vrbak';
     await fsp.rename(orig, bak);
-    try { await moveFile(tmp, target); } catch (e) { await fsp.rename(bak, orig).catch(() => {}); throw e; }
+    try { await fsp.rename(staged, target); } catch (e) { await fsp.rename(bak, orig).catch(() => {}); throw e; }
     await fsp.unlink(bak);
   } else {
     origPath = await dispose(orig, s.originals, s);
-    await moveFile(tmp, target);
+    await fsp.rename(staged, target); // if this ever fails, startup recovery promotes the .vrnew file
   }
   if (s.keepDates) await fsp.utimes(target, st.atime, st.mtime).catch(() => {});
   const nst = await fsp.stat(target);
@@ -240,7 +254,7 @@ function baseOpts(r: Row, s: Settings, tmp: string): EncOpts {
 /** Temp output: next to the source, or in the scratch folder when "encode in scratch" is on. */
 const tmpFor = (r: Row, ext: string) => getSettings().encodeInScratch
   ? path.join(scratchDir(), `${r.id}_${path.basename(r.path, path.extname(r.path)).slice(0, 80)}.vrtmp${ext}`)
-  : path.join(path.dirname(r.path), `${path.basename(r.path, path.extname(r.path))}.vrtmp${ext}`);
+  : path.join(path.dirname(r.path), `${path.basename(r.path, path.extname(r.path))}.${r.id}.vrtmp${ext}`); // id avoids clashes (a.mp4 + a.avi)
 /** Rename, or copy + delete when the scratch folder is on another drive. */
 async function moveFile(from: string, to: string) {
   try { await fsp.rename(from, to); } catch (e: any) {
@@ -300,7 +314,7 @@ async function encodeJob(r: Row, alive: () => boolean, job: Job) {
       return;
     }
     job.stage = 'finalizing';
-    const { target, mtime, origPath } = await finalize(r.path, tmp, ext, s);
+    const { target, mtime, origPath } = await finalize(r.id, r.path, tmp, ext, s);
     const qh = await quickHash(target, newSize).catch(() => null);
     commitDone(r, target, mtime, origPath, newSize, {
       quality: audioOnly ? null : qv, encoder: audioOnly ? 'copy' : enc, vmaf: vm, codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate,
@@ -326,7 +340,7 @@ async function repairJob(r: Row, alive: () => boolean, job: Job) {
       job.stage = 'verifying';
       const p2 = await probe(tmp);
       if (!p2.duration || !(await tailCheck(tmp, p2.duration))) throw new Error('remuxed file still unreadable');
-      const { target, mtime, origPath } = await finalize(r.path, tmp, '.mkv', s);
+      const { target, mtime, origPath } = await finalize(r.id, r.path, tmp, '.mkv', s);
       const st = await fsp.stat(target);
       tx(() => {
         q.run('DELETE FROM files WHERE path=? AND id<>?', target, r.id);
@@ -345,7 +359,7 @@ async function repairJob(r: Row, alive: () => boolean, job: Job) {
       const p2 = await probe(tmp);
       if (!p2.duration) throw new Error('re-encoded file unreadable');
       const newSize = (await fsp.stat(tmp)).size;
-      const { target, mtime, origPath } = await finalize(r.path, tmp, ext, s);
+      const { target, mtime, origPath } = await finalize(r.id, r.path, tmp, ext, s);
       commitDone(p, target, mtime, origPath, newSize, {
         encoder: s.encoder, quality: s.quality[s.encoder], codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate, duration: p2.duration,
         reason: 'repaired by re-encode', health: 'repaired', health_issue: `repaired by re-encode (was: ${prev})`, fix: null, checked: 0,
@@ -384,7 +398,7 @@ export async function scan(folders: string[]) {
     try { ents = await fsp.readdir(d, { withFileTypes: true }); } catch { log(`Cannot read ${d}`); return; }
     for (const e of ents) {
       const p = path.join(d, e.name);
-      if (e.isDirectory()) { if (!e.name.startsWith('$') && e.name !== 'System Volume Information') await walk(p); }
+      if (e.isDirectory()) { if (!e.name.startsWith('$') && e.name !== 'System Volume Information' && e.name !== 'video-shrinker-tmp') await walk(p); }
       else if (e.isFile() && exts.has(path.extname(e.name).toLowerCase()) && !e.name.includes('.vrtmp.')) {
         try { const st = await fsp.stat(p); batch.push([p, st.size, Math.floor(st.mtimeMs), scanId, Date.now()]); state.scanFound++; if (batch.length >= 500) flush(); } catch {}
       }
