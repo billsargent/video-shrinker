@@ -2,16 +2,19 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { db, q, update, tx, TMP_DIR, Row } from './db.js';
-import { getSettings, Settings } from './settings.js';
-import { probe, quickHash, frameHashes, run, killAll, encodeArgs, BIN } from './ff.js';
+import { getSettings, audioTarget, Settings } from './settings.js';
+import { probe, quickHash, frameHashes, run, killAll, encodeArgs, remuxArgs, tailCheck, deepCheck, progressParser, audioNeedsReencode, BIN, EncOpts } from './ff.js';
 import { score } from './scorer.js';
 import { sample } from './sampler.js';
 import { dispose } from './dispose.js';
 import { buildDupes } from './dupes.js';
 
-export interface Job { id: number; name: string; stage: string; pct: number; speed: string; started: number }
+export type Phase = 'analyze' | 'hash' | 'check' | 'encode' | 'repair';
+export const PHASES: Phase[] = ['analyze', 'hash', 'check', 'encode', 'repair'];
+export interface Job { id: number; kind: Phase; name: string; stage: string; pct: number; speed: string; started: number }
 export const state = {
-  paused: true, scanning: 0, lowDisk: false, gen: 0, encRate: 0, dupesDirty: false, buildingDupes: false,
+  run: { analyze: false, hash: false, check: false, encode: false, repair: false } as Record<Phase, boolean>,
+  scanning: 0, scanFound: 0, lowDisk: false, gen: 0, encRate: 0, dupesDirty: false, buildingDupes: false, stopping: false,
   jobs: new Map<number, Job>(), log: [] as string[],
 };
 const busy = new Set<number>();
@@ -39,27 +42,33 @@ async function cleanupTmp() {
 function resetRunning() {
   q.run("UPDATE files SET status='new' WHERE status='analyzing'");
   q.run("UPDATE files SET status='analyzed' WHERE status='encoding'");
-  q.run('UPDATE files SET hashed=0 WHERE hashed=2'); // fingerprinting interrupted
-}
-
-/** Re-run analysis for automatically skipped files (e.g. after changing settings or a scoring fix). */
-export function requeueSkipped() {
-  return q.run(`UPDATE files SET status='new', reason=NULL, vmaf=NULL WHERE status='skipped' AND encoded_by_us=0 AND COALESCE(reason,'')<>'skipped manually'`).changes;
+  q.run('UPDATE files SET hashed=0 WHERE hashed=2');
+  q.run('UPDATE files SET checked=0 WHERE checked=2');
 }
 
 export async function recover() { resetRunning(); await cleanupTmp(); }
 
-export async function stopNow() {
-  state.paused = true;
+export async function stopNow(keepPhases = false) {
+  if (!keepPhases) for (const p of PHASES) state.run[p] = false;
   state.gen++;
   killAll();
   await sleep(1500);
   await cleanupTmp();
   resetRunning();
-  log('Stopped – running jobs cancelled and returned to the queue');
+  log(keepPhases ? 'Schedule window ended – running jobs cancelled, will resume next window' : 'Stopped – running jobs cancelled and returned to the queue');
 }
 
-function inSchedule(s: Settings) {
+export function setPhase(phase: Phase | 'all', on: boolean) {
+  for (const p of phase === 'all' ? PHASES : [phase]) state.run[p] = on;
+  log(`${on ? 'Started' : 'Paused'} ${phase === 'all' ? 'all steps' : phase}${on ? '' : ' (running jobs will finish)'}`);
+}
+
+/** Re-run analysis for automatically skipped files (e.g. after changing settings or a scoring fix). */
+export function requeueSkipped() {
+  return q.run(`UPDATE files SET status='new', reason=NULL, vmaf=NULL WHERE status='skipped' AND encoded_by_us=0 AND COALESCE(reason,'') NOT IN ('skipped manually','ignored problem')`).changes;
+}
+
+export function inSchedule(s: Settings) {
   if (!s.scheduleOn) return true;
   const h = new Date().getHours();
   return s.scheduleStart <= s.scheduleEnd ? h >= s.scheduleStart && h < s.scheduleEnd : h >= s.scheduleStart || h < s.scheduleEnd;
@@ -68,68 +77,96 @@ function freeGB(dir: string) {
   try { const st = fs.statfsSync(dir); return (st.bavail * st.bsize) / 1e9; } catch { return Infinity; }
 }
 const busyList = () => [...busy].join(',') || '-1';
+const READY = `status IN ('analyzed','done','skipped')`;
 
 export function tick() {
   const s = getSettings();
-  if (state.paused || !inSchedule(s)) return;
+  if (!inSchedule(s)) {
+    if (s.scheduleHardStop && state.jobs.size && !state.stopping) { state.stopping = true; stopNow(true).finally(() => (state.stopping = false)); }
+    return;
+  }
+  // Light workers (analysis, fingerprints, health checks) share the analysis slots.
   while (aActive < s.analyzeConcurrency) {
-    let r = q.get(`SELECT * FROM files WHERE status='new' LIMIT 1`);
-    if (r) { update(r.id, { status: 'analyzing' }); start('a', r, analyze); continue; }
-    if (s.dupes) {
-      r = q.get(`SELECT * FROM files WHERE hashed=0 AND status IN ('analyzed','done','skipped') AND id NOT IN (${busyList()}) LIMIT 1`);
-      if (r) { update(r.id, { hashed: 2 }); start('a', r, hashJob); continue; } // 2 = in progress
-    }
+    let r: Row | undefined;
+    if (state.run.analyze && (r = q.get(`SELECT * FROM files WHERE status='new' LIMIT 1`))) { update(r.id, { status: 'analyzing' }); start('analyze', r, analyze); continue; }
+    if (state.run.hash && s.dupes && (r = q.get(`SELECT * FROM files WHERE hashed=0 AND ${READY} AND id NOT IN (${busyList()}) LIMIT 1`))) { update(r.id, { hashed: 2 }); start('hash', r, hashJob); continue; }
+    if (state.run.check && (r = q.get(`SELECT * FROM files WHERE checked=0 AND ${READY} AND id NOT IN (${busyList()}) LIMIT 1`))) { update(r.id, { checked: 2 }); start('check', r, checkJob); continue; }
     break;
   }
   if (aActive === 0 && state.dupesDirty && !state.buildingDupes) {
     state.buildingDupes = true;
-    setImmediate(() => {
-      try { const t = Date.now(); const n = buildDupes(); log(`Duplicate scan: ${n} groups (${((Date.now() - t) / 1000).toFixed(1)}s)`); }
-      catch (e) { log('Duplicate scan failed: ' + errMsg(e)); }
-      state.dupesDirty = false; state.buildingDupes = false;
-    });
+    state.dupesDirty = false;
+    const t = Date.now();
+    buildDupes().then((n) => log(`Duplicate scan: ${n} groups (${((Date.now() - t) / 1000).toFixed(1)}s)`))
+      .catch((e) => log('Duplicate scan failed: ' + errMsg(e))).finally(() => (state.buildingDupes = false));
   }
-  if (s.waitForAnalysis && q.get(`SELECT 1 FROM files WHERE status IN ('new','analyzing') LIMIT 1`)) return;
+  // Heavy workers (encode / repair).
   while (eActive < s.encodeConcurrency) {
-    const r = q.get(`SELECT * FROM files WHERE status='analyzed' AND decision IN ('encode','sample') AND id NOT IN (${busyList()}) ORDER BY priority DESC LIMIT 1`);
+    const dec = state.run.encode ? `('encode','sample','audio','repair')` : state.run.repair ? `('repair')` : null;
+    if (!dec) break;
+    const r = q.get(`SELECT * FROM files WHERE status='analyzed' AND decision IN ${dec} AND id NOT IN (${busyList()}) ORDER BY (decision='repair') DESC, priority DESC LIMIT 1`);
     if (!r) break;
-    const need = s.minFreeGB + r.size / 1e9;
-    if (freeGB(path.dirname(r.path)) < need) {
+    if (freeGB(path.dirname(r.path)) < s.minFreeGB + (r.size || 0) / 1e9) {
       if (!state.lowDisk) log(`Low disk space near ${path.dirname(r.path)} – encoding held`);
       state.lowDisk = true;
       break;
     }
     state.lowDisk = false;
     update(r.id, { status: 'encoding' });
-    start('e', r, encodeJob);
+    start(r.decision === 'repair' ? 'repair' : 'encode', r, r.decision === 'repair' ? repairJob : encodeJob);
   }
+  if (state.run.repair && eActive === 0 && !q.get(`SELECT 1 FROM files WHERE status='analyzed' AND decision='repair' LIMIT 1`)) state.run.repair = false;
 }
 
-function start(kind: 'a' | 'e', r: Row, fn: (r: Row, alive: () => boolean) => Promise<void>) {
+function start(kind: Phase, r: Row, fn: (r: Row, alive: () => boolean, job: Job) => Promise<void>) {
   const g = state.gen;
+  const job: Job = { id: r.id, kind, name: path.basename(r.path), stage: kind, pct: 0, speed: '', started: Date.now() };
   busy.add(r.id);
-  kind === 'a' ? aActive++ : eActive++;
-  fn(r, () => g === state.gen)
+  state.jobs.set(r.id, job);
+  kind === 'encode' || kind === 'repair' ? eActive++ : aActive++;
+  fn(r, () => g === state.gen, job)
     .catch((e) => log('Unexpected: ' + errMsg(e)))
-    .finally(() => { busy.delete(r.id); kind === 'a' ? aActive-- : eActive--; state.jobs.delete(r.id); });
+    .finally(() => { busy.delete(r.id); kind === 'encode' || kind === 'repair' ? eActive-- : aActive--; state.jobs.delete(r.id); });
 }
 
-async function analyze(r: Row, alive: () => boolean) {
+function markBroken(r: Row, health: 'broken' | 'junk', issue: string, fix: 'remux' | 'reencode' | 'none', extra: Row = {}) {
+  update(r.id, { ...extra, status: 'broken', health, health_issue: issue, fix, decision: null, reason: issue });
+  log(`Problem: ${path.basename(r.path)} – ${issue}`);
+}
+
+async function analyze(r: Row, alive: () => boolean, job: Job) {
   const s = getSettings();
   try {
+    job.stage = 'reading';
     const st = await fsp.stat(r.path);
-    const p = await probe(r.path);
+    if (st.size === 0) return void (alive() && markBroken(r, 'junk', 'empty file (0 bytes)', 'none', { size: 0 }));
+    let p;
+    try { p = await probe(r.path); } catch (e) {
+      if (!alive()) return;
+      const m = errMsg(e);
+      if (m === 'no video stream') return markBroken(r, 'junk', 'no video stream (audio-only or not a video)', 'none', { size: st.size });
+      const moov = /moov atom not found/i.test(m);
+      return markBroken(r, 'broken', moov ? 'truncated MP4 – index (moov atom) is missing; needs a reference file to rebuild' : 'cannot be opened: ' + m, moov ? 'none' : 'remux', { size: st.size });
+    }
+    job.pct = 40;
     const qh = await quickHash(r.path, st.size);
+    const base = { ...p, size: st.size, qhash: qh };
+    if (!p.duration) return void (alive() && markBroken(r, 'broken', 'missing duration / index', 'remux', base));
+    if (s.tailCheck) {
+      job.stage = 'checking end of file'; job.pct = 70;
+      if (!(await tailCheck(r.path, p.duration))) return void (alive() && markBroken(r, 'broken', 'end of file unreadable (truncated or corrupt)', 'remux', base));
+    }
     const sc = score(p, st.size, s, !!r.encoded_by_us);
     if (!alive()) return;
-    update(r.id, { ...p, size: st.size, qhash: qh, bpp: sc.bpp, pred_saving: sc.pred, priority: sc.priority, decision: sc.decision, reason: sc.reason, error: null,
-      status: sc.decision === 'skip' ? 'skipped' : 'analyzed' });
+    update(r.id, { ...base, bpp: sc.bpp, pred_saving: sc.pred, priority: sc.priority, decision: sc.decision, reason: sc.reason, error: null,
+      health: r.health === 'repaired' ? 'repaired' : null, status: sc.decision === 'skip' ? 'skipped' : 'analyzed' });
   } catch (e) {
     if (alive()) update(r.id, { status: 'failed', decision: 'skip', error: errMsg(e) });
   }
 }
 
-async function hashJob(r: Row, alive: () => boolean) {
+async function hashJob(r: Row, alive: () => boolean, job: Job) {
+  job.stage = 'fingerprinting keyframes';
   try {
     const h = await frameHashes(r.path);
     if (alive()) { update(r.id, { hashes: h, hashed: 1 }); state.dupesDirty = true; }
@@ -139,21 +176,35 @@ async function hashJob(r: Row, alive: () => boolean) {
   if (!alive()) update(r.id, { hashed: 0 });
 }
 
-async function doEncode(r: Row, enc: any, qv: number, tmp: string, container: 'mkv' | 'mp4', subs: boolean, job: Job) {
-  let buf = '';
-  const res = await run(BIN.ffmpeg, encodeArgs({ enc, q: qv, src: r.path, out: tmp, container, acodec: r.acodec, subs, width: r.width, height: r.height, progress: true }), {
-    onStdout: (b) => {
-      buf += b.toString();
-      const lines = buf.split('\n');
-      buf = lines.pop()!;
-      for (const l of lines) {
-        const [k, v] = l.split('=');
-        if (k === 'out_time_us' && r.duration) job.pct = Math.min(100, (+v / 1e6 / r.duration) * 100) || job.pct;
-        else if (k === 'speed') job.speed = v.trim();
-      }
-    },
-  });
-  return { ok: res.code === 0, err: res.stderr.trim().split('\n').slice(-3).join(' ') };
+async function checkJob(r: Row, alive: () => boolean, job: Job) {
+  job.stage = 'decoding whole file';
+  try {
+    const res = await deepCheck(r.path, progressParser(r.duration, (pct, sp) => { job.pct = pct; job.speed = sp; }));
+    if (!alive()) return void update(r.id, { checked: 0 });
+    if (res.errors || res.failed) {
+      if (r.status === 'done') return void update(r.id, { checked: 1, health: 'issues', health_issue: `${res.errors} decode errors: ${res.first}` });
+      markBroken(r, 'broken', `${res.errors} decode error${res.errors === 1 ? '' : 's'}: ${res.first}`, res.tsOnly ? 'remux' : 'reencode', { checked: 1 });
+    } else update(r.id, { checked: 1, health: r.health === 'repaired' ? 'repaired' : 'ok' });
+  } catch (e) {
+    if (alive()) update(r.id, { checked: -1, error: errMsg(e) }); else update(r.id, { checked: 0 });
+  }
+}
+
+/** Run an ffmpeg job with progress, retrying without hw decode, then without subtitles. */
+/** Run an ffmpeg job with progress, retrying without hw decode, then without subtitles. */
+async function encodeWithRetries(r: Row, o: EncOpts, job: Job, alive: () => boolean, label: string) {
+  const tries = [{ hwdec: !!o.hwdec, subs: true }, { hwdec: false, subs: true }, { hwdec: false, subs: false }]
+    .filter((t, i, a) => a.findIndex((x) => x.hwdec === t.hwdec && x.subs === t.subs) === i);
+  let err = '';
+  for (const [i, t] of tries.entries()) {
+    job.stage = label + (i ? ` (retry ${i}: ${t.hwdec ? '' : 'sw decode'}${t.subs ? '' : ', no subs'})` : '');
+    job.pct = 0;
+    const res = await run(BIN.ffmpeg, encodeArgs({ ...o, ...t, progress: true }), { onStdout: progressParser(r.duration, (pct, sp) => { job.pct = pct; job.speed = sp; }) });
+    if (res.code === 0) return;
+    if (!alive()) return;
+    err = res.stderr.trim().split('\n').slice(-3).join(' ');
+  }
+  throw new Error(err || 'ffmpeg failed');
 }
 
 async function finalize(orig: string, tmp: string, ext: string, s: Settings) {
@@ -162,6 +213,7 @@ async function finalize(orig: string, tmp: string, ext: string, s: Settings) {
   let target = path.join(dir, base + ext);
   const same = target.toLowerCase() === orig.toLowerCase();
   if (!same) for (let i = 1; fs.existsSync(target); i++) target = path.join(dir, `${base} (${i})${ext}`);
+  let origPath: string | null = null;
   if (s.originals === 'replace') {
     // Never delete the original before the new file is in place: park it as a backup first.
     const bak = orig + '.vrbak';
@@ -169,64 +221,135 @@ async function finalize(orig: string, tmp: string, ext: string, s: Settings) {
     try { await fsp.rename(tmp, target); } catch (e) { await fsp.rename(bak, orig).catch(() => {}); throw e; }
     await fsp.unlink(bak);
   } else {
-    await dispose(orig, s.originals, s);
+    origPath = await dispose(orig, s.originals, s);
     await fsp.rename(tmp, target);
   }
-  await fsp.utimes(target, st.atime, st.mtime).catch(() => {});
-  return { target, mtime: Math.floor(st.mtimeMs) };
+  if (s.keepDates) await fsp.utimes(target, st.atime, st.mtime).catch(() => {});
+  const nst = await fsp.stat(target);
+  return { target, mtime: Math.floor(nst.mtimeMs), origPath };
 }
 
-async function encodeJob(r: Row, alive: () => boolean) {
+function baseOpts(r: Row, s: Settings, tmp: string): EncOpts {
+  return {
+    enc: s.encoder, q: s.quality[s.encoder], src: r.path, out: tmp, container: s.container, width: r.width, height: r.height, fps: r.fps,
+    acodec: r.acodec, abitrate: r.abitrate, achannels: r.achannels, audioCodec: s.audioCodec, audioTarget: audioTarget(s, r.achannels || 2),
+    maxHeight: s.maxHeight, maxFps: s.maxFps, hwdec: s.hwDecode,
+  };
+}
+const tmpFor = (p: string, ext: string) => path.join(path.dirname(p), `${path.basename(p, path.extname(p))}.vrtmp${ext}`);
+
+async function failJob(r: Row, job: Job, e: any, alive: () => boolean, extra: Row = {}) {
+  if (!alive()) return;
+  const t = q.get('SELECT tmp_path FROM files WHERE id=?', r.id)?.tmp_path;
+  if (t) await fsp.rm(t, { force: true }).catch(() => {});
+  update(r.id, { status: 'failed', tmp_path: null, error: errMsg(e), ...extra });
+  log(`Failed ${job.name}: ${errMsg(e)}`);
+}
+
+function commitDone(r: Row, target: string, mtime: number, origPath: string | null, newSize: number, f: Row) {
+  tx(() => {
+    q.run('DELETE FROM files WHERE path=? AND id<>?', target, r.id);
+    update(r.id, { status: 'done', path: target, mtime, orig_size: r.size, size: newSize, new_size: newSize, tmp_path: null, encoded_by_us: 1,
+      src_codec: r.src_codec || r.codec, orig_path: origPath, done_at: Date.now(), error: null, hashed: 0, ...f });
+  });
+}
+
+async function encodeJob(r: Row, alive: () => boolean, job: Job) {
   const s = getSettings();
-  const job: Job = { id: r.id, name: path.basename(r.path), stage: 'starting', pct: 0, speed: '', started: Date.now() };
-  state.jobs.set(r.id, job);
   try {
+    const audioOnly = r.decision === 'audio';
     let enc = s.encoder, qv = s.quality[enc], vm: number | null = null;
     if (r.decision === 'sample' && s.useSampling) {
-      job.stage = 'sampling';
-      const res = await sample(r, s, (m) => (job.stage = m));
+      job.kind = 'encode';
+      const res = await sample(r, s, (m, pct) => { job.stage = m; job.pct = pct; });
       if (!alive()) return;
       if (!res.ok) { update(r.id, { status: 'skipped', reason: res.reason, vmaf: res.vmaf }); log(`Skip ${job.name}: ${res.reason}`); return; }
       enc = res.encoder; qv = res.q; vm = res.vmaf;
     }
     const ext = '.' + s.container;
-    const tmp = path.join(path.dirname(r.path), `${path.basename(r.path, path.extname(r.path))}.vrtmp${ext}`);
+    const tmp = tmpFor(r.path, ext);
     update(r.id, { tmp_path: tmp });
-    job.stage = `encoding ${enc} q${qv}`;
-    let res = await doEncode(r, enc, qv, tmp, s.container, true, job);
-    if (!res.ok && s.container === 'mkv' && alive()) { job.stage += ' (no subs)'; res = await doEncode(r, enc, qv, tmp, 'mkv', false, job); }
+    const o = { ...baseOpts(r, s, tmp), enc, q: qv, videoCopy: audioOnly };
+    if (audioOnly && !audioNeedsReencode(o)) throw new Error('audio no longer above target');
+    await encodeWithRetries(r, o, job, alive, audioOnly ? 'shrinking audio (video copied)' : `encoding ${enc} q${qv}`);
     if (!alive()) return;
-    if (!res.ok) throw new Error(res.err || 'ffmpeg failed');
 
-    job.stage = 'verifying';
+    job.stage = 'verifying'; job.pct = 100;
     const newSize = (await fsp.stat(tmp)).size;
     const p2 = await probe(tmp);
     if (Math.abs(p2.duration - r.duration) > Math.max(2, r.duration * 0.01)) throw new Error(`duration mismatch: ${p2.duration.toFixed(1)}s vs ${r.duration.toFixed(1)}s`);
     const saving = 1 - newSize / r.size;
-    if (saving < s.minSaving) {
+    const minSave = audioOnly ? 0.03 : s.minSaving;
+    if (saving < minSave) {
       await fsp.rm(tmp, { force: true });
       update(r.id, { status: 'skipped', tmp_path: null, new_size: newSize, reason: `only ${(saving * 100).toFixed(1)}% smaller after encode` });
       log(`Skip ${job.name}: only ${(saving * 100).toFixed(1)}% smaller`);
       return;
     }
     job.stage = 'finalizing';
-    const { target, mtime } = await finalize(r.path, tmp, ext, s);
+    const { target, mtime, origPath } = await finalize(r.path, tmp, ext, s);
     const qh = await quickHash(target, newSize).catch(() => null);
-    tx(() => {
-      q.run('DELETE FROM files WHERE path=? AND id<>?', target, r.id);
-      update(r.id, { status: 'done', path: target, mtime, orig_size: r.size, size: newSize, new_size: newSize, tmp_path: null, quality: qv, encoder: enc, vmaf: vm,
-        encoded_by_us: 1, codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate, qhash: qh, error: null });
+    commitDone(r, target, mtime, origPath, newSize, {
+      quality: audioOnly ? null : qv, encoder: audioOnly ? 'copy' : enc, vmaf: vm, codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate,
+      abitrate: p2.abitrate, acodec: p2.acodec, audio_lossless: p2.audio_lossless, qhash: qh, reason: audioOnly ? 'audio shrunk' : r.reason,
     });
-    const sp = r.duration / ((Date.now() - job.started) / 1000);
-    state.encRate = state.encRate ? state.encRate * 0.8 + sp * 0.2 : sp;
-    log(`Done ${job.name}: ${fmtB(r.size)} → ${fmtB(newSize)} (−${(saving * 100).toFixed(0)}%)`);
+    if (!audioOnly) { const sp = r.duration / ((Date.now() - job.started) / 1000); state.encRate = state.encRate ? state.encRate * 0.8 + sp * 0.2 : sp; }
+    log(`Done ${job.name}: ${fmtB(r.size)} → ${fmtB(newSize)} (−${(saving * 100).toFixed(0)}%)${audioOnly ? ' [audio]' : ''}`);
+  } catch (e) { await failJob(r, job, e, alive); }
+}
+
+async function repairJob(r: Row, alive: () => boolean, job: Job) {
+  const s = getSettings();
+  const fix = r.fix === 'reencode' ? 'reencode' : 'remux';
+  const prev = r.health_issue || 'problem';
+  try {
+    if (fix === 'remux') {
+      const tmp = tmpFor(r.path, '.mkv');
+      update(r.id, { tmp_path: tmp });
+      job.stage = 'repair: rebuilding container';
+      const res = await run(BIN.ffmpeg, remuxArgs(r.path, tmp), { onStdout: progressParser(r.duration || 0, (pct, sp) => { job.pct = pct; job.speed = sp; }) });
+      if (!alive()) return;
+      if (res.code) throw new Error(res.stderr.trim().split('\n').slice(-2).join(' ') || 'remux failed');
+      job.stage = 'verifying';
+      const p2 = await probe(tmp);
+      if (!p2.duration || !(await tailCheck(tmp, p2.duration))) throw new Error('remuxed file still unreadable');
+      const { target, mtime, origPath } = await finalize(r.path, tmp, '.mkv', s);
+      const st = await fsp.stat(target);
+      tx(() => {
+        q.run('DELETE FROM files WHERE path=? AND id<>?', target, r.id);
+        update(r.id, { status: 'new', path: target, size: st.size, mtime, tmp_path: null, orig_path: origPath, health: 'repaired', health_issue: `repaired by remux (was: ${prev})`,
+          fix: null, checked: 0, hashed: 0, decision: null, error: null });
+      });
+      log(`Repaired ${job.name} by remux – queued for analysis`);
+    } else {
+      const p = r.width ? r : { ...r, ...(await probe(r.path)) };
+      const ext = '.' + s.container;
+      const tmp = tmpFor(r.path, ext);
+      update(r.id, { tmp_path: tmp });
+      await encodeWithRetries(p, { ...baseOpts(p, s, tmp), repair: true, hwdec: false }, job, alive, 'repair: re-encoding with error concealment');
+      if (!alive()) return;
+      job.stage = 'verifying';
+      const p2 = await probe(tmp);
+      if (!p2.duration) throw new Error('re-encoded file unreadable');
+      const newSize = (await fsp.stat(tmp)).size;
+      const { target, mtime, origPath } = await finalize(r.path, tmp, ext, s);
+      commitDone(p, target, mtime, origPath, newSize, {
+        encoder: s.encoder, quality: s.quality[s.encoder], codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate, duration: p2.duration,
+        reason: 'repaired by re-encode', health: 'repaired', health_issue: `repaired by re-encode (was: ${prev})`, fix: null, checked: 0,
+      });
+      log(`Repaired ${job.name} by re-encode`);
+    }
   } catch (e) {
-    if (!alive()) return;
-    const t = q.get('SELECT tmp_path FROM files WHERE id=?', r.id)?.tmp_path;
-    if (t) await fsp.rm(t, { force: true }).catch(() => {});
-    update(r.id, { status: 'failed', tmp_path: null, error: errMsg(e) });
-    log(`Failed ${job.name}: ${errMsg(e)}`);
+    // Escalate: a failed remux suggests a re-encode; a failed re-encode means it's not fixable here.
+    await failJob(r, job, e, alive, { status: 'broken', fix: fix === 'remux' ? 'reencode' : 'none', health_issue: `${prev} | ${fix} failed: ${errMsg(e)}` });
   }
+}
+
+export function queueRepair(ids: number[] | 'all', fix?: 'remux' | 'reencode') {
+  const where = ids === 'all' ? `status='broken' AND fix IN ('remux','reencode')` : `status IN ('broken','failed') AND id IN (${ids.map(Number).join(',') || -1})`;
+  const n = q.run(`UPDATE files SET status='analyzed', decision='repair', priority=1e18${fix ? `, fix='${fix}'` : ''} WHERE ${where}`).changes;
+  if (n) { state.run.repair = true; log(`Queued ${n} file(s) for repair`); }
+  return n;
 }
 
 export async function scan(folders: string[]) {
@@ -238,8 +361,9 @@ export async function scan(folders: string[]) {
     ON CONFLICT(path) DO UPDATE SET seen=excluded.seen,
       status=CASE WHEN files.size=excluded.size AND files.mtime=excluded.mtime THEN files.status ELSE 'new' END,
       hashed=CASE WHEN files.size=excluded.size AND files.mtime=excluded.mtime THEN files.hashed ELSE 0 END,
+      checked=CASE WHEN files.size=excluded.size AND files.mtime=excluded.mtime THEN files.checked ELSE 0 END,
       size=excluded.size, mtime=excluded.mtime`);
-  let batch: any[][] = [], found = 0;
+  let batch: any[][] = [];
   const flush = () => { const b = batch; batch = []; tx(() => { for (const x of b) ins.run(...x); }); };
   async function walk(d: string) {
     if (skipDir && d.toLowerCase() === skipDir) return;
@@ -249,33 +373,46 @@ export async function scan(folders: string[]) {
       const p = path.join(d, e.name);
       if (e.isDirectory()) { if (!e.name.startsWith('$') && e.name !== 'System Volume Information') await walk(p); }
       else if (e.isFile() && exts.has(path.extname(e.name).toLowerCase()) && !e.name.includes('.vrtmp.')) {
-        try { const st = await fsp.stat(p); batch.push([p, st.size, Math.floor(st.mtimeMs), scanId, Date.now()]); found++; if (batch.length >= 500) flush(); } catch {}
+        try { const st = await fsp.stat(p); batch.push([p, st.size, Math.floor(st.mtimeMs), scanId, Date.now()]); state.scanFound++; if (batch.length >= 500) flush(); } catch {}
       }
     }
   }
   state.scanning++;
+  state.scanFound = 0;
   try {
     for (const f of folders) {
       const root = path.resolve(f);
-      log(`Scanning ${root}…`);
+      log(`Loading ${root}…`);
       await walk(root);
       flush();
       const gone = q.run(`DELETE FROM files WHERE substr(lower(path),1,?)=? AND (seen IS NULL OR seen<>?) AND status NOT IN ('encoding','analyzing')`, root.length, root.toLowerCase(), scanId);
       if (gone.changes) log(`Removed ${gone.changes} entries for files no longer on disk`);
     }
-    log(`Scan complete: ${found} videos found`);
+    log(`Load complete: ${state.scanFound} videos found`);
   } finally { state.scanning--; }
+}
+
+export function summary() {
+  return q.get(`SELECT COUNT(*) total, COALESCE(SUM(size),0) bytes,
+    SUM(status IN ('new','analyzing')) pending,
+    SUM(status='analyzed' AND decision='encode') toEncode, SUM(status='analyzed' AND decision='sample') toTest, SUM(status='analyzed' AND decision='audio') toAudio,
+    SUM(CASE WHEN status='analyzed' AND decision IN ('encode','sample','audio') THEN size ELSE 0 END) queuedBytes,
+    SUM(CASE WHEN status='analyzed' AND decision IN ('encode','sample','audio') THEN size*COALESCE(pred_saving,0) ELSE 0 END) pred,
+    SUM(CASE WHEN status IN ('analyzed','encoding') AND decision IN ('encode','sample') THEN duration ELSE 0 END) queuedDur,
+    SUM(status='encoding') encoding, SUM(status='done') done,
+    SUM(CASE WHEN status='done' THEN COALESCE(orig_size,0)-COALESCE(new_size,0) ELSE 0 END) saved,
+    SUM(status='skipped') skipped, SUM(status='failed') failed, SUM(status='broken') broken,
+    SUM(status='broken' AND fix IN ('remux','reencode')) fixable,
+    SUM(${READY}) ready, SUM(${READY} AND hashed IN (1,-1)) hashed, SUM(${READY} AND checked IN (1,-1)) checked
+    FROM files`)!;
 }
 
 export function snapshot() {
   const s = getSettings();
-  const groups = q.all(`SELECT status, COUNT(*) n, SUM(size) bytes, SUM(COALESCE(orig_size,0)-COALESCE(new_size,0)) saved,
-    SUM(size*COALESCE(pred_saving,0)) pred, SUM(duration) dur FROM files GROUP BY status`);
-  const toHash = s.dupes ? (q.get(`SELECT COUNT(*) n FROM files WHERE hashed=0 AND status<>'failed'`)?.n ?? 0) : 0;
-  const queuedDur = groups.filter((g) => g.status === 'analyzed' || g.status === 'encoding').reduce((a, g) => a + (g.dur || 0), 0);
+  const sum = summary();
   return {
-    paused: state.paused, scanning: state.scanning > 0, lowDisk: state.lowDisk, inSchedule: inSchedule(s), buildingDupes: state.buildingDupes,
-    jobs: [...state.jobs.values()], log: state.log.slice(-60), groups, toHash, encRate: state.encRate,
-    eta: state.encRate ? queuedDur / (state.encRate * s.encodeConcurrency) : null,
+    run: state.run, scanning: state.scanning > 0, scanFound: state.scanFound, lowDisk: state.lowDisk, inSchedule: inSchedule(s), buildingDupes: state.buildingDupes,
+    jobs: [...state.jobs.values()], log: state.log.slice(-80), sum, encRate: state.encRate, dupesOn: s.dupes, folders: s.folders.length,
+    eta: state.encRate && sum.queuedDur ? sum.queuedDur / (state.encRate * s.encodeConcurrency) : null,
   };
 }

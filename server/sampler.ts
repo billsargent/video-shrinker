@@ -7,20 +7,23 @@ import type { Settings, Encoder } from './settings.js';
 interface Trial { enc: Encoder; q: number; ratio: number; vmaf: number; fail?: boolean }
 
 /** Encode a few short clips, measure size ratio + VMAF, and search for the highest q that still meets the target. */
-export async function sample(r: Row, s: Settings, stage: (m: string) => void) {
+export async function sample(r: Row, s: Settings, stage: (m: string, pct: number) => void) {
   const SEG = Math.min(5, r.duration);
   const starts = r.duration < 30 ? [0] : [0.15, 0.45, 0.75].map((x) => r.duration * x);
   const vshare = r.bitrate ? Math.min(1, r.vbitrate / r.bitrate) : 0.9;
-
+  const fpsOut = s.maxFps && r.fps > s.maxFps + 0.5 ? s.maxFps : undefined;
   const refs: string[] = [];
+  let trials = 0;
+
   async function trial(enc: Encoder, q: number): Promise<Trial> {
     let bytes = 0;
     const scores: number[] = [];
+    trials++;
     for (const [i, ss] of starts.entries()) {
-      stage(`sampling ${enc} q${q} (${i + 1}/${starts.length})`);
-      if (!refs[i]) { const ref = path.join(TMP_DIR, `s${r.id}_${i}_ref.mkv`); await refCut(r.path, ss, SEG, ref); refs[i] = ref; }
+      stage(`testing ${enc} q${q} · clip ${i + 1}/${starts.length}`, Math.min(95, (trials - 1) * 30 + ((i + 1) / starts.length) * 30));
+      if (!refs[i]) { const ref = path.join(TMP_DIR, `s${r.id}_${i}_ref.mkv`); await refCut(r.path, ss, SEG, ref, fpsOut); refs[i] = ref; }
       const out = path.join(TMP_DIR, `s${r.id}_${i}.mkv`);
-      const res = await run(BIN.ffmpeg, encodeArgs({ enc, q, src: r.path, out, container: 'mkv', ss, t: SEG, noAudio: true, width: r.width, height: r.height }));
+      const res = await run(BIN.ffmpeg, encodeArgs({ enc, q, src: r.path, out, container: 'mkv', ss, t: SEG, noAudio: true, width: r.width, height: r.height, fps: r.fps, maxHeight: s.maxHeight, maxFps: s.maxFps }));
       if (res.code) throw new Error('sample encode failed: ' + res.stderr.trim().slice(-200));
       bytes += fs.statSync(out).size;
       scores.push(await vmaf(out, refs[i], r.width, r.height));
@@ -54,6 +57,6 @@ export async function sample(r: Row, s: Settings, stage: (m: string) => void) {
     for (const f of refs) if (f) fs.rmSync(f, { force: true });
   }
   if (best.fail) return { ok: false as const, reason: `VMAF ${best.vmaf.toFixed(1)} below target even at q${best.q}`, vmaf: best.vmaf };
-  if (saving(best) < s.minSaving) return { ok: false as const, reason: `sample: only ${(saving(best) * 100).toFixed(0)}% saving at VMAF ${best.vmaf.toFixed(1)}`, vmaf: best.vmaf };
+  if (saving(best) < s.minSaving) return { ok: false as const, reason: `test: only ${(saving(best) * 100).toFixed(0)}% saving at VMAF ${best.vmaf.toFixed(1)}`, vmaf: best.vmaf };
   return { ok: true as const, encoder: best.enc, q: best.q, vmaf: best.vmaf };
 }
