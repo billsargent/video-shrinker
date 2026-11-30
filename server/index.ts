@@ -97,7 +97,7 @@ app.post('/api/reveal/:id', async (req) => {
   const r = fileRow(idOf(req));
   const which = (req.query as any).which;
   const p = which === 'orig' ? r?.orig_path : r?.path;
-  if (p) spawn('explorer', [`/select,"${path.normalize(p)}"`], { detached: true, windowsVerbatimArguments: true });
+  if (p) spawn('explorer', [`/select,"${path.normalize(p)}"`], { detached: true, windowsVerbatimArguments: true }).on('error', () => {});
   return { ok: true };
 });
 
@@ -213,6 +213,7 @@ app.get('/api/stream/:id', (req, reply) => {
   if (!r || !p || !fs.existsSync(p)) return reply.code(404).send('not available');
   const codec = which === 'orig' ? r.src_codec || r.codec : r.codec;
   const ff = spawn(BIN.ffmpeg, streamArgs(p, +t || 0, codec || '', !!transcode), { windowsHide: true });
+  ff.on('error', () => reply.raw.destroy()); // e.g. ffmpeg missing – don't crash the server
   reply.hijack();
   reply.raw.writeHead(200, { 'content-type': 'video/mp4', 'cache-control': 'no-store' });
   ff.stdout.pipe(reply.raw);
