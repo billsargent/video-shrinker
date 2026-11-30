@@ -32,6 +32,8 @@ export async function buildDupes() {
   const parent = new Map<number, number>();
   const find = (x: number): number => { while (parent.get(x) !== x) { const p = parent.get(x)!; parent.set(x, parent.get(p)!); x = p; } return x; };
   const uni = (a: number, b: number) => { a = find(a); b = find(b); if (a !== b) parent.set(a, b); };
+  const ignored = new Set(q.all('SELECT a,b FROM dupe_ignore').map((r) => `${r.a}-${r.b}`));
+  const ign = (x: number, y: number) => ignored.has(x < y ? `${x}-${y}` : `${y}-${x}`);
   const sim = new Map<number, number>(), kind = new Map<number, string>();
   const mark = (id: number, v: number, k: string) => { if (v > (sim.get(id) ?? 0)) sim.set(id, v); if (k === 'similar' || !kind.has(id)) kind.set(id, k); };
   for (const r of rows) parent.set(r.id, r.id);
@@ -41,7 +43,7 @@ export async function buildDupes() {
   for (const r of rows) {
     if (!r.qhash) continue;
     const k = `${r.size}:${r.qhash}`, o = exact.get(k);
-    if (o !== undefined) { uni(o, r.id); mark(o, 1, 'exact'); mark(r.id, 1, 'exact'); } else exact.set(k, r.id);
+    if (o !== undefined && !ign(o, r.id)) { uni(o, r.id); mark(o, 1, 'exact'); mark(r.id, 1, 'exact'); } else exact.set(k, r.id);
   }
 
   // Perceptual: LSH on 16-bit bands of each frame hash to find candidates, then score containment.
@@ -74,7 +76,7 @@ export async function buildDupes() {
       const b = H.get(o)!;
       if (c < Math.max(3, Math.min(a.length, b.length) / 2 * 0.15)) continue;
       const key = id < o ? `${id}-${o}` : `${o}-${id}`;
-      if (done.has(key)) continue;
+      if (done.has(key) || ignored.has(key)) continue;
       done.add(key);
       const s = Math.max(contain(a, b), contain(b, a));
       if (s >= thr) { uni(id, o); mark(id, s, 'similar'); mark(o, s, 'similar'); }

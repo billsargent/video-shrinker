@@ -302,7 +302,10 @@ function RepairHelp({ onClose }: { onClose: () => void }) {
 
 function Dupes({ onPlay }: { onPlay: PlayFn }) {
   const [groups, setGroups] = useState<any[] | null>(null);
-  const load = () => api('/dupes').then(setGroups);
+  const [ignoredPairs, setIgnoredPairs] = useState(0);
+  const load = () => api('/dupes').then((d) => { setGroups(d.groups); setIgnoredPairs(d.ignoredPairs); });
+  const ignore = async (g: any) => { await api('/dupes/ignore', { grp: g.grp }); setGroups((gs) => gs && gs.filter((x) => x.grp !== g.grp)); setIgnoredPairs((n) => n + (g.files.length * (g.files.length - 1)) / 2); };
+  const unignore = async () => { if (!confirm('Restore all groups previously marked as not duplicates?')) return; await api('/dupes/unignore', {}); load(); };
   useEffect(() => { load(); }, []);
   const keep = async (g: any, keepId: number) => {
     const rm = g.files.filter((f: any) => f.id !== keepId);
@@ -328,11 +331,13 @@ function Dupes({ onPlay }: { onPlay: PlayFn }) {
         <button onClick={async () => { await api('/dupes/rebuild', {}); load(); }}>Rebuild now</button>
         <button onClick={() => auto('exact')}>Auto-resolve exact copies</button>
         <button className="danger" onClick={() => auto('all')}>Auto-resolve all</button>
+        {ignoredPairs > 0 && <button className="helpbtn" onClick={unignore} title="Bring back groups you marked as not duplicates">Restore ignored ({ignoredPairs} pair{ignoredPairs === 1 ? '' : 's'})</button>}
       </div>
       {!groups.length && <p className="muted">No duplicates found yet. Run the <b>Fingerprint</b> step on the dashboard.</p>}
       {groups.slice(0, 200).map((g, i) => (
         <div className="dgroup" key={i}>
-          <div className="muted small">Reclaimable {fmtB(g.waste)}</div>
+          <div className="row dhead"><span className="muted small grow">{g.files.length} files · reclaimable {fmtB(g.waste)}</span>
+            <button title="Not duplicates – hide this group and never group these files together again" onClick={() => ignore(g)}>🚫 Not duplicates</button></div>
           <div className="dfiles">
             {g.files.map((f: any) => (
               <div className="dfile" key={f.id}>
