@@ -613,7 +613,8 @@ function SettingsView() {
       <fieldset><legend>Originals</legend>
         <label>After a successful encode or repair{sel('originals', [['recycle', 'Send original to Recycle Bin'], ['move', 'Move original to folder (enables before/after compare)'], ['replace', 'Replace (delete original)']])}</label>
         {s.originals === 'move' && <label>Move originals to<PathInput value={s.moveDir} title="Choose where to move originals" onChange={(v) => set('moveDir', v)} /></label>}
-        {s.originals === 'recycle' && <p className="muted small">Note: on network drives Windows may delete instead of recycling.</p>}
+        {s.originals === 'recycle' && <p className="warnc small">⚠ Network drives (NAS, mapped drives, \\server\share) have no Windows Recycle Bin. Files there are refused rather than
+          permanently deleted, so the encode fails safely – use “Move original to folder” for network libraries.</p>}
         <label>{chk('keepDates')} Keep the original file's modified date on the new file</label>
       </fieldset>
       <fieldset><legend>Performance & schedule</legend>

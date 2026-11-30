@@ -236,7 +236,9 @@ async function encodeWithRetries(r: Row, o: EncOpts, job: Job, alive: () => bool
   throw new Error(err || 'ffmpeg failed');
 }
 
-async function finalize(id: number, orig: string, tmp: string, ext: string, s: Settings) {
+async function finalize(id: number, orig: string, tmp: string, ext: string, _jobSettings: Settings) {
+  // Re-read settings now: long encodes may have started before the user changed what happens to originals.
+  const s = getSettings();
   const st = await fsp.stat(orig);
   const dir = path.dirname(orig), base = path.basename(orig, path.extname(orig));
   let target = path.join(dir, base + ext);
