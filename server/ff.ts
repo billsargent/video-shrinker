@@ -4,6 +4,20 @@ import fsp from 'node:fs/promises';
 import type { Encoder } from './settings.js';
 
 export const running = new Set<ChildProcess>();
+export const BIN = { ffmpeg: process.env.FFMPEG || 'ffmpeg', ffprobe: process.env.FFPROBE || 'ffprobe' };
+
+/** Returns a list of problems with the ffmpeg install (empty = OK). */
+export async function checkTools() {
+  const issues: string[] = [];
+  for (const [k, b] of Object.entries(BIN)) {
+    try { const r = await run(b, ['-version']); if (r.code) issues.push(`${k} failed to run`); } catch { issues.push(`${k} not found (set ${k.toUpperCase()} env var or add it to PATH)`); }
+  }
+  if (!issues.length) {
+    const f = await run(BIN.ffmpeg, ['-hide_banner', '-filters']);
+    if (!f.stdout.toString().includes('libvmaf')) issues.push('ffmpeg has no libvmaf – smart sampling will fail (use a "full" build)');
+  }
+  return issues;
+}
 
 export function run(cmd: string, args: string[], opts: { onStdout?: (b: Buffer) => void; env?: NodeJS.ProcessEnv } = {}) {
   return new Promise<{ code: number; stdout: Buffer; stderr: string }>((resolve, reject) => {
@@ -20,7 +34,7 @@ export function run(cmd: string, args: string[], opts: { onStdout?: (b: Buffer) 
 export const killAll = () => { for (const p of running) p.kill('SIGKILL'); };
 
 export async function probe(file: string) {
-  const r = await run('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file]);
+  const r = await run(BIN.ffprobe, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file]);
   if (r.code) throw new Error(r.stderr.trim().slice(-300) || 'ffprobe failed');
   const j = JSON.parse(r.stdout.toString());
   const streams: any[] = j.streams || [];
@@ -53,7 +67,7 @@ export async function quickHash(file: string, size: number) {
 
 /** 64-bit dHash of every keyframe (keyframes land on scene cuts, so they line up across re-encodes). */
 export async function frameHashes(file: string) {
-  const r = await run('ffmpeg', ['-v', 'error', '-skip_frame', 'nokey', '-i', file, '-map', '0:v:0', '-an', '-sn',
+  const r = await run(BIN.ffmpeg, ['-v', 'error', '-skip_frame', 'nokey', '-i', file, '-map', '0:v:0', '-an', '-sn',
     '-vf', 'scale=9:8:flags=area,format=gray', '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1']);
   const buf = r.stdout;
   const n = Math.floor(buf.length / 72);
@@ -79,7 +93,7 @@ export async function frameHashes(file: string) {
 }
 
 export async function vmaf(dist: string, src: string, ss: number, t: number, w: number, h: number) {
-  const r = await run('ffmpeg', ['-hide_banner', '-i', dist, '-ss', ss.toFixed(2), '-t', String(t), '-i', src, '-lavfi',
+  const r = await run(BIN.ffmpeg, ['-hide_banner', '-i', dist, '-ss', ss.toFixed(2), '-t', String(t), '-i', src, '-lavfi',
     `[0:v]scale=${w}:${h}:flags=bicubic,format=yuv420p,setpts=PTS-STARTPTS[d];[1:v]format=yuv420p,setpts=PTS-STARTPTS[r];[d][r]libvmaf=n_threads=8:n_subsample=2`,
     '-f', 'null', '-']);
   const m = r.stderr.match(/VMAF score:\s*([\d.]+)/);
@@ -88,7 +102,7 @@ export async function vmaf(dist: string, src: string, ss: number, t: number, w: 
 }
 
 export async function thumb(src: string, at: number, out: string) {
-  const r = await run('ffmpeg', ['-v', 'error', '-y', '-ss', at.toFixed(1), '-i', src, '-frames:v', '1', '-vf', 'scale=320:-2', '-q:v', '5', out]);
+  const r = await run(BIN.ffmpeg, ['-v', 'error', '-y', '-ss', at.toFixed(1), '-i', src, '-frames:v', '1', '-vf', 'scale=320:-2', '-q:v', '5', out]);
   if (r.code) throw new Error('thumb failed');
 }
 

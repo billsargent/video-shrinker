@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { TMP_DIR, Row } from './db.js';
-import { run, encodeArgs, vmaf } from './ff.js';
+import { run, encodeArgs, vmaf, BIN } from './ff.js';
 import type { Settings, Encoder } from './settings.js';
 
 interface Trial { enc: Encoder; q: number; ratio: number; vmaf: number; fail?: boolean }
@@ -18,7 +18,7 @@ export async function sample(r: Row, s: Settings, stage: (m: string) => void) {
     for (const [i, ss] of starts.entries()) {
       stage(`sampling ${enc} q${q} (${i + 1}/${starts.length})`);
       const out = path.join(TMP_DIR, `s${r.id}_${i}.mkv`);
-      const res = await run('ffmpeg', encodeArgs({ enc, q, src: r.path, out, container: 'mkv', ss, t: SEG, noAudio: true, width: r.width, height: r.height }));
+      const res = await run(BIN.ffmpeg, encodeArgs({ enc, q, src: r.path, out, container: 'mkv', ss, t: SEG, noAudio: true, width: r.width, height: r.height }));
       if (res.code) throw new Error('sample encode failed: ' + res.stderr.trim().slice(-200));
       bytes += fs.statSync(out).size;
       scores.push(await vmaf(out, r.path, ss, SEG, r.width, r.height));

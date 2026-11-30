@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { db, q, update, tx, TMP_DIR, Row } from './db.js';
 import { getSettings, Settings } from './settings.js';
-import { probe, quickHash, frameHashes, run, killAll, encodeArgs } from './ff.js';
+import { probe, quickHash, frameHashes, run, killAll, encodeArgs, BIN } from './ff.js';
 import { score } from './scorer.js';
 import { sample } from './sampler.js';
 import { dispose } from './dispose.js';
@@ -133,7 +133,7 @@ async function hashJob(r: Row, alive: () => boolean) {
 
 async function doEncode(r: Row, enc: any, qv: number, tmp: string, container: 'mkv' | 'mp4', subs: boolean, job: Job) {
   let buf = '';
-  const res = await run('ffmpeg', encodeArgs({ enc, q: qv, src: r.path, out: tmp, container, acodec: r.acodec, subs, width: r.width, height: r.height, progress: true }), {
+  const res = await run(BIN.ffmpeg, encodeArgs({ enc, q: qv, src: r.path, out: tmp, container, acodec: r.acodec, subs, width: r.width, height: r.height, progress: true }), {
     onStdout: (b) => {
       buf += b.toString();
       const lines = buf.split('\n');
