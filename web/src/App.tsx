@@ -63,11 +63,14 @@ function agg(groups: any[] = []) {
 }
 
 function Dash({ st }: { st: any }) {
+  const [issues, setIssues] = useState<string[]>([]);
+  useEffect(() => { api('/health').then((h) => setIssues(h.issues)).catch(() => {}); }, []);
   if (!st) return <p className="muted">Connecting…</p>;
   const a = agg(st.groups);
   const ctl = (action: string) => api('/control', { action });
   return (
     <>
+      {issues.map((i) => <div key={i} className="pill bad" style={{ display: 'block', marginBottom: 8 }}>⚠ {i}</div>)}
       <div className="row">
         {st.paused ? <button className="primary" onClick={() => ctl('start')}>▶ Start / Resume</button> : <button onClick={() => ctl('pause')}>⏸ Pause (finish current)</button>}
         <button className="danger" onClick={() => confirm('Cancel running jobs now? They go back to the queue.') && ctl('stop')}>⏹ Stop now</button>

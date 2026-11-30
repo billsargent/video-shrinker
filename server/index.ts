@@ -8,12 +8,15 @@ import { getSettings, saveSettings } from './settings.js';
 import { state, tick, recover, stopNow, scan, snapshot, log } from './queue.js';
 import { buildDupes } from './dupes.js';
 import { dispose } from './dispose.js';
-import { thumb } from './ff.js';
+import { thumb, checkTools } from './ff.js';
 
 const PORT = 5174;
 const app = Fastify();
 await recover();
-setInterval(tick, 500);
+const toolIssues = await checkTools();
+for (const i of toolIssues) log('⚠ ' + i);
+setInterval(() => { if (!toolIssues.some((i) => i.includes('not found'))) tick(); }, 500);
+app.get('/api/health', async () => ({ issues: toolIssues }));
 
 app.get('/api/state', async () => snapshot());
 
