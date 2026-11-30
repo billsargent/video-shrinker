@@ -1,4 +1,6 @@
-import { q } from './db.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { q, TMP_DIR } from './db.js';
 
 export type Encoder = 'hevc_amf' | 'libx265' | 'libsvtav1';
 export interface Settings {
@@ -34,6 +36,8 @@ export interface Settings {
   scheduleHardStop: boolean;
   audioCodec: 'aac' | 'opus';
   audioKbps: number; // target for stereo; scaled up for surround
+  scratchDir: string; // '' = app's data/tmp folder
+  encodeInScratch: boolean;
 }
 
 export const defaults: Settings = {
@@ -69,7 +73,17 @@ export const defaults: Settings = {
   scheduleHardStop: false,
   audioCodec: 'aac',
   audioKbps: 160,
+  scratchDir: '',
+  encodeInScratch: false,
 };
+
+/** Working folder for test clips, reference cuts and stills. Always an app-owned subfolder, so cleanup never touches user files. */
+export function scratchDir() {
+  const base = getSettings().scratchDir;
+  const d = base ? path.join(base, 'video-shrinker-tmp') : TMP_DIR;
+  fs.mkdirSync(d, { recursive: true });
+  return d;
+}
 
 /** Target audio bitrate (bps) for a given channel count. */
 export const audioTarget = (s: Settings, ch: number) => Math.round(s.audioKbps * 1000 * (ch > 2 ? Math.min(ch, 8) / 2 * 0.75 : 1));

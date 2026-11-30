@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { q, THUMB_DIR, TMP_DIR } from './db.js';
-import { getSettings, saveSettings } from './settings.js';
+import { q, THUMB_DIR } from './db.js';
+import { getSettings, saveSettings, scratchDir } from './settings.js';
 import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase } from './queue.js';
 import { buildDupes, autoPlan } from './dupes.js';
 import { dispose } from './dispose.js';
@@ -185,7 +185,7 @@ app.get('/api/frame/:id', async (req, reply) => {
   const r = fileRow(id);
   const p = which === 'orig' ? r?.orig_path : r?.path;
   if (!r || !p || !fs.existsSync(p)) return reply.code(404).send('not available');
-  const out = path.join(TMP_DIR, `f_${id}_${which}_${Date.now()}.jpg`);
+  const out = path.join(scratchDir(), `f_${id}_${which}_${Date.now()}.jpg`);
   try { await frameAt(p, +t || 0, r.width || 1280, r.height || 720, out); } catch (e: any) { return reply.code(500).send(e.message); }
   const buf = await fsp.readFile(out);
   fs.rmSync(out, { force: true });

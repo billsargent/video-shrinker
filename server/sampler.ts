@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { TMP_DIR, Row } from './db.js';
+import type { Row } from './db.js';
 import { run, encodeArgs, vmaf, refCut, BIN } from './ff.js';
-import type { Settings, Encoder } from './settings.js';
+import { scratchDir, type Settings, type Encoder } from './settings.js';
 
 interface Trial { enc: Encoder; q: number; ratio: number; vmaf: number; fail?: boolean }
 
@@ -21,8 +21,8 @@ export async function sample(r: Row, s: Settings, stage: (m: string, pct: number
     trials++;
     for (const [i, ss] of starts.entries()) {
       stage(`testing ${enc} q${q} · clip ${i + 1}/${starts.length}`, Math.min(95, (trials - 1) * 30 + ((i + 1) / starts.length) * 30));
-      if (!refs[i]) { const ref = path.join(TMP_DIR, `s${r.id}_${i}_ref.mkv`); await refCut(r.path, ss, SEG, ref, fpsOut); refs[i] = ref; }
-      const out = path.join(TMP_DIR, `s${r.id}_${i}.mkv`);
+      if (!refs[i]) { const ref = path.join(scratchDir(), `s${r.id}_${i}_ref.mkv`); await refCut(r.path, ss, SEG, ref, fpsOut); refs[i] = ref; }
+      const out = path.join(scratchDir(), `s${r.id}_${i}.mkv`);
       const res = await run(BIN.ffmpeg, encodeArgs({ enc, q, src: r.path, out, container: 'mkv', ss, t: SEG, noAudio: true, width: r.width, height: r.height, fps: r.fps, maxHeight: s.maxHeight, maxFps: s.maxFps }));
       if (res.code) throw new Error('sample encode failed: ' + res.stderr.trim().slice(-200));
       bytes += fs.statSync(out).size;

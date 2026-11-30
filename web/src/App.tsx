@@ -527,7 +527,10 @@ function SettingsView() {
       <fieldset><legend>Performance & schedule</legend>
         <label>Simultaneous encodes{num('encodeConcurrency')}</label>
         <label>Simultaneous analysis / fingerprint / check jobs{num('analyzeConcurrency')}</label>
-        <label>Keep at least this much free disk (GB){num('minFreeGB')}</label>
+        <label>Scratch folder <span className="muted small">(test clips, quality checks, comparison stills · blank = app's data folder)</span>
+          <PathInput value={s.scratchDir} placeholder="data\tmp (default)" title="Choose a scratch folder (a fast local drive is best)" onChange={(v) => set('scratchDir', v)} /></label>
+        <label>{chk('encodeInScratch')} Write encodes to the scratch folder first, then move them into place (helps when videos are on a slow or network drive)</label>
+        <label>Keep at least this much free disk (GB) <span className="muted small">— checked on the video's drive and the scratch drive</span>{num('minFreeGB')}</label>
         <label>{chk('scheduleOn')} Only run between hours</label>
         {s.scheduleOn && <>
           <div className="row">{num('scheduleStart')} to {num('scheduleEnd')} <span className="muted small">(24h, e.g. 22 → 7)</span></div>
