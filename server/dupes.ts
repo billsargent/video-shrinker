@@ -8,13 +8,32 @@ const pc = (x: number) => {
 };
 
 /** Fraction of A's frames that have a near-identical frame (<=10 bits) somewhere in B. */
-/** Fraction of A's frames that have a near-identical frame (<=10 bits) somewhere in B. */
+const MIN_FRAMES = 8; // fewer usable keyframes than this = not enough evidence for a fuzzy match
+const MAX_DIST = 8; // bits (of 64) two frames may differ by and still count as the same picture
+
+/**
+ * How much of A appears in B *in the same order*. Each A frame is paired with its closest B frame; only the
+ * longest in-order run of those pairings counts. Real copies/clips line up in sequence; different videos that
+ * merely share similar-looking shots (same room, series, studio) match scattered frames out of order and score low.
+ */
 function contain(a: Uint32Array, b: Uint32Array) {
-  let m = 0;
+  const seq: number[] = [];
   for (let i = 0; i < a.length; i += 2) {
-    for (let j = 0; j < b.length; j += 2) if (pc(a[i] ^ b[j]) + pc(a[i + 1] ^ b[j + 1]) <= 10) { m++; break; }
+    let best = MAX_DIST + 1, bj = -1;
+    for (let j = 0; j < b.length; j += 2) {
+      const d = pc(a[i] ^ b[j]) + pc(a[i + 1] ^ b[j + 1]);
+      if (d < best) { best = d; bj = j; if (d === 0) break; }
+    }
+    if (bj >= 0) seq.push(bj);
   }
-  return m / (a.length / 2);
+  // Longest non-decreasing subsequence of matched positions in B (patience sorting, O(n log n)).
+  const tails: number[] = [];
+  for (const x of seq) {
+    let lo = 0, hi = tails.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (tails[m] <= x) lo = m + 1; else hi = m; }
+    tails[lo] = x;
+  }
+  return tails.length >= 6 ? tails.length / (a.length / 2) : 0;
 }
 
 function bandKeys(a: Uint32Array) {
@@ -54,7 +73,7 @@ export async function buildDupes() {
     const a = new Uint32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
     const f: number[] = [];
     for (let i = 0; i < a.length; i += 2) if (a[i] || a[i + 1]) f.push(a[i], a[i + 1]);
-    if (f.length >= 6) H.set(r.id, Uint32Array.from(f));
+    if (f.length >= MIN_FRAMES * 2) H.set(r.id, Uint32Array.from(f));
   }
   const keys = new Map<number, Set<number>>(), idx = new Map<number, number[]>();
   for (const [id, a] of H) {

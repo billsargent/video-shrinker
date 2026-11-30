@@ -122,7 +122,7 @@ export async function frameHashes(file: string) {
     for (let i = 0; i < 72; i++) { const v = buf[o + i]; sum += v; sq += v * v; }
     const sd = Math.sqrt(Math.max(0, sq / 72 - (sum / 72) ** 2));
     let hi = 0, lo = 0;
-    if (sd >= 6) { // skip near-flat frames (black/fades) – they match everything
+    if (sd >= 10) { // skip low-detail frames (black, fades, flat walls) – their hashes are mostly noise and match everything
       for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
         const bit = buf[o + y * 9 + x] > buf[o + y * 9 + x + 1] ? 1 : 0;
         const i = y * 8 + x;
