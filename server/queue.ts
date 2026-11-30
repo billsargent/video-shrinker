@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { db, q, update, tx, TMP_DIR, Row } from './db.js';
-import { getSettings, audioTarget, Settings } from './settings.js';
+import { getSettings, audioTarget, scratchDir, Settings } from './settings.js';
 import { probe, quickHash, frameHashes, run, killAll, encodeArgs, remuxArgs, tailCheck, deepCheck, progressParser, audioNeedsReencode, BIN, EncOpts } from './ff.js';
 import { score } from './scorer.js';
 import { sample } from './sampler.js';
@@ -31,7 +31,7 @@ export function log(m: string) {
 }
 
 async function cleanupTmp() {
-  for (const f of fs.readdirSync(TMP_DIR)) fs.rmSync(path.join(TMP_DIR, f), { force: true });
+  for (const d of new Set([TMP_DIR, scratchDir()])) for (const f of fs.readdirSync(d)) fs.rmSync(path.join(d, f), { force: true });
   for (const r of q.all('SELECT id,path,tmp_path FROM files WHERE tmp_path IS NOT NULL')) {
     const bak = r.path + '.vrbak';
     if (!fs.existsSync(r.path) && fs.existsSync(bak)) { await fsp.rename(bak, r.path).catch(() => {}); log(`Restored original from backup: ${r.path}`); }
@@ -106,7 +106,8 @@ export function tick() {
     if (!dec) break;
     const r = q.get(`SELECT * FROM files WHERE status='analyzed' AND decision IN ${dec} AND id NOT IN (${busyList()}) ORDER BY (decision='repair') DESC, priority DESC LIMIT 1`);
     if (!r) break;
-    if (freeGB(path.dirname(r.path)) < s.minFreeGB + (r.size || 0) / 1e9) {
+    const need = s.minFreeGB + (r.size || 0) / 1e9;
+    if (freeGB(path.dirname(r.path)) < need || (s.encodeInScratch && freeGB(scratchDir()) < need)) {
       if (!state.lowDisk) log(`Low disk space near ${path.dirname(r.path)} – encoding held`);
       state.lowDisk = true;
       break;
@@ -218,11 +219,11 @@ async function finalize(orig: string, tmp: string, ext: string, s: Settings) {
     // Never delete the original before the new file is in place: park it as a backup first.
     const bak = orig + '.vrbak';
     await fsp.rename(orig, bak);
-    try { await fsp.rename(tmp, target); } catch (e) { await fsp.rename(bak, orig).catch(() => {}); throw e; }
+    try { await moveFile(tmp, target); } catch (e) { await fsp.rename(bak, orig).catch(() => {}); throw e; }
     await fsp.unlink(bak);
   } else {
     origPath = await dispose(orig, s.originals, s);
-    await fsp.rename(tmp, target);
+    await moveFile(tmp, target);
   }
   if (s.keepDates) await fsp.utimes(target, st.atime, st.mtime).catch(() => {});
   const nst = await fsp.stat(target);
@@ -236,7 +237,19 @@ function baseOpts(r: Row, s: Settings, tmp: string): EncOpts {
     maxHeight: s.maxHeight, maxFps: s.maxFps, hwdec: s.hwDecode,
   };
 }
-const tmpFor = (p: string, ext: string) => path.join(path.dirname(p), `${path.basename(p, path.extname(p))}.vrtmp${ext}`);
+/** Temp output: next to the source, or in the scratch folder when "encode in scratch" is on. */
+const tmpFor = (r: Row, ext: string) => getSettings().encodeInScratch
+  ? path.join(scratchDir(), `${r.id}_${path.basename(r.path, path.extname(r.path)).slice(0, 80)}.vrtmp${ext}`)
+  : path.join(path.dirname(r.path), `${path.basename(r.path, path.extname(r.path))}.vrtmp${ext}`);
+/** Rename, or copy + delete when the scratch folder is on another drive. */
+async function moveFile(from: string, to: string) {
+  try { await fsp.rename(from, to); } catch (e: any) {
+    if (e.code !== 'EXDEV') throw e;
+    await fsp.copyFile(from, to + '.vrpart');
+    await fsp.rename(to + '.vrpart', to);
+    await fsp.rm(from, { force: true });
+  }
+}
 
 async function failJob(r: Row, job: Job, e: any, alive: () => boolean, extra: Row = {}) {
   if (!alive()) return;
@@ -267,7 +280,7 @@ async function encodeJob(r: Row, alive: () => boolean, job: Job) {
       enc = res.encoder; qv = res.q; vm = res.vmaf;
     }
     const ext = '.' + s.container;
-    const tmp = tmpFor(r.path, ext);
+    const tmp = tmpFor(r, ext);
     update(r.id, { tmp_path: tmp });
     const o = { ...baseOpts(r, s, tmp), enc, q: qv, videoCopy: audioOnly };
     if (audioOnly && !audioNeedsReencode(o)) throw new Error('audio no longer above target');
@@ -304,7 +317,7 @@ async function repairJob(r: Row, alive: () => boolean, job: Job) {
   const prev = r.health_issue || 'problem';
   try {
     if (fix === 'remux') {
-      const tmp = tmpFor(r.path, '.mkv');
+      const tmp = tmpFor(r, '.mkv');
       update(r.id, { tmp_path: tmp });
       job.stage = 'repair: rebuilding container';
       const res = await run(BIN.ffmpeg, remuxArgs(r.path, tmp), { onStdout: progressParser(r.duration || 0, (pct, sp) => { job.pct = pct; job.speed = sp; }) });
@@ -324,7 +337,7 @@ async function repairJob(r: Row, alive: () => boolean, job: Job) {
     } else {
       const p = r.width ? r : { ...r, ...(await probe(r.path)) };
       const ext = '.' + s.container;
-      const tmp = tmpFor(r.path, ext);
+      const tmp = tmpFor(r, ext);
       update(r.id, { tmp_path: tmp });
       await encodeWithRetries(p, { ...baseOpts(p, s, tmp), repair: true, hwdec: false }, job, alive, 'repair: re-encoding with error concealment');
       if (!alive()) return;
