@@ -196,6 +196,20 @@ function Dupes() {
   );
 }
 
+function PathInput({ value, onChange, kind = 'folder', title, placeholder }: { value: string; onChange: (v: string) => void; kind?: 'folder' | 'file'; title: string; placeholder?: string }) {
+  const [busy, setBusy] = useState(false);
+  const browse = async () => {
+    setBusy(true);
+    try { const r = await api('/pick', { kind, title, start: value }); if (r.path) onChange(r.path); } finally { setBusy(false); }
+  };
+  return (
+    <div className="pathin">
+      <input value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />
+      <button type="button" onClick={browse} disabled={busy}>{busy ? 'Waiting for dialog…' : 'Browse…'}</button>
+    </div>
+  );
+}
+
 function SettingsView() {
   const [s, setS] = useState<any>(null);
   const [saved, setSaved] = useState(false);
@@ -207,7 +221,15 @@ function SettingsView() {
   const save = async () => { setS(await api('/settings', s)); setSaved(true); };
   return (
     <div className="settings">
-      <label>Folders to process (one per line)<textarea rows={4} value={s.folders.join('\n')} onChange={(e) => set('folders', e.target.value.split('\n').map((x) => x.trim()).filter(Boolean))} /></label>
+      <fieldset><legend>Folders to process</legend>
+        {s.folders.map((f: string, i: number) => (
+          <div className="row" key={i} style={{ marginBottom: 0 }}>
+            <PathInput value={f} title="Choose a folder of videos" onChange={(v) => set('folders', s.folders.map((x: string, j: number) => (j === i ? v : x)))} />
+            <button className="danger" onClick={() => set('folders', s.folders.filter((_: string, j: number) => j !== i))}>Remove</button>
+          </div>
+        ))}
+        <div><button onClick={async () => { const r = await api('/pick', { kind: 'folder', title: 'Add a folder of videos' }); if (r.path && !s.folders.includes(r.path)) set('folders', [...s.folders, r.path]); }}>+ Add folder…</button></div>
+      </fieldset>
       <fieldset><legend>Encoding</legend>
         <label>Encoder<select value={s.encoder} onChange={(e) => set('encoder', e.target.value)}>
           <option value="hevc_amf">HEVC – AMD GPU (fast)</option><option value="libx265">HEVC – x265 CPU (smaller, slower)</option><option value="libsvtav1">AV1 – SVT CPU (smallest, slowest)</option>
@@ -229,7 +251,7 @@ function SettingsView() {
         <label>After a successful encode<select value={s.originals} onChange={(e) => set('originals', e.target.value)}>
           <option value="recycle">Send original to Recycle Bin</option><option value="move">Move original to folder</option><option value="replace">Replace (delete original)</option>
         </select></label>
-        {s.originals === 'move' && <label>Move originals to<input value={s.moveDir} onChange={(e) => set('moveDir', e.target.value)} /></label>}
+        {s.originals === 'move' && <label>Move originals to<PathInput value={s.moveDir} title="Choose where to move originals" onChange={(v) => set('moveDir', v)} /></label>}
       </fieldset>
       <fieldset><legend>Performance & schedule</legend>
         <label>Simultaneous encodes{num('encodeConcurrency')}</label>
@@ -242,6 +264,10 @@ function SettingsView() {
       <fieldset><legend>Duplicates</legend>
         <label>{chk('dupes')} Fingerprint videos to find duplicates</label>
         <label>Similarity threshold (0–1){num('dupeThreshold', 0.05)}</label>
+      </fieldset>
+      <fieldset><legend>Tools</legend>
+        <label>ffmpeg.exe <span className="muted small">(blank = use PATH)</span><PathInput kind="file" value={s.ffmpegPath} placeholder="ffmpeg" title="Locate ffmpeg.exe" onChange={(v) => set('ffmpegPath', v)} /></label>
+        <label>ffprobe.exe <span className="muted small">(blank = use PATH)</span><PathInput kind="file" value={s.ffprobePath} placeholder="ffprobe" title="Locate ffprobe.exe" onChange={(v) => set('ffprobePath', v)} /></label>
       </fieldset>
       <label>Extensions<input value={s.extensions.join(', ')} onChange={(e) => set('extensions', e.target.value.split(/[,\s]+/).filter(Boolean))} /></label>
       <div className="row"><button className="primary" onClick={save}>Save settings</button>{saved && <span className="pill ok">saved</span>}</div>

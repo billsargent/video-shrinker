@@ -8,15 +8,20 @@ import { getSettings, saveSettings } from './settings.js';
 import { state, tick, recover, stopNow, scan, snapshot, log } from './queue.js';
 import { buildDupes } from './dupes.js';
 import { dispose } from './dispose.js';
-import { thumb, checkTools } from './ff.js';
+import { thumb, checkTools, applyBin, pickPath } from './ff.js';
 
 const PORT = 5174;
 const app = Fastify();
 await recover();
-const toolIssues = await checkTools();
+applyBin(getSettings());
+let toolIssues = await checkTools();
 for (const i of toolIssues) log('⚠ ' + i);
 setInterval(() => { if (!toolIssues.some((i) => i.includes('not found'))) tick(); }, 500);
 app.get('/api/health', async () => ({ issues: toolIssues }));
+app.post('/api/pick', async (req) => {
+  const { kind, title, start } = req.body as any;
+  return { path: await pickPath(kind === 'file' ? 'file' : 'folder', title || 'Choose', start) };
+});
 
 app.get('/api/state', async () => snapshot());
 
@@ -79,7 +84,12 @@ app.post('/api/reveal/:id', async (req) => {
 });
 
 app.get('/api/settings', async () => getSettings());
-app.post('/api/settings', async (req) => saveSettings(req.body as any));
+app.post('/api/settings', async (req) => {
+  const s = saveSettings(req.body as any);
+  applyBin(s);
+  toolIssues = await checkTools();
+  return s;
+});
 
 app.get('/api/dupes', async () => {
   const rows = q.all(`SELECT d.grp,d.sim,d.kind,f.id,f.path,f.size,f.codec,f.width,f.height,f.duration,f.bitrate,f.status

@@ -36,3 +36,4 @@ td.name { max-width:360px; overflow:hidden; text-overflow:ellipsis; } td.small {
 .settings label:has(> input[type=checkbox]) { flex-direction:row; align-items:center; }
 fieldset { border:1px solid var(--line); border-radius:10px; display:flex; flex-direction:column; gap:10px; padding:12px; }
 legend { color:var(--muted); padding:0 6px; }
+.pathin { display:flex; gap:6px; flex:1; } .pathin input { flex:1; min-width:0; }
