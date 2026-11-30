@@ -23,6 +23,8 @@ export interface Settings {
   scheduleEnd: number;
   minFreeGB: number;
   extensions: string[];
+  ffmpegPath: string;
+  ffprobePath: string;
 }
 
 export const defaults: Settings = {
@@ -47,6 +49,8 @@ export const defaults: Settings = {
   scheduleEnd: 7,
   minFreeGB: 20,
   extensions: ['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'm4v', 'mpg', 'mpeg', 'ts', 'm2ts', 'mts', 'webm', '3gp', 'vob', 'divx', 'ogv', 'asf', 'rm', 'rmvb'],
+  ffmpegPath: '',
+  ffprobePath: '',
 };
 
 let cache: Settings | null = null;

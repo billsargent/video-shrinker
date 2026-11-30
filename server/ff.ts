@@ -4,7 +4,22 @@ import fsp from 'node:fs/promises';
 import type { Encoder } from './settings.js';
 
 export const running = new Set<ChildProcess>();
-export const BIN = { ffmpeg: process.env.FFMPEG || 'ffmpeg', ffprobe: process.env.FFPROBE || 'ffprobe' };
+export const BIN = { ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' };
+export function applyBin(s: { ffmpegPath?: string; ffprobePath?: string }) {
+  BIN.ffmpeg = s.ffmpegPath || process.env.FFMPEG || 'ffmpeg';
+  BIN.ffprobe = s.ffprobePath || process.env.FFPROBE || 'ffprobe';
+}
+
+/** Open a native Windows folder/file dialog on this PC and return the chosen path (null if cancelled). */
+export async function pickPath(kind: 'folder' | 'file', title: string, start?: string) {
+  const ps = kind === 'folder'
+    ? `$d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description=$env:VR_TITLE; $d.ShowNewFolderButton=$true; if($env:VR_START){$d.SelectedPath=$env:VR_START}; if($d.ShowDialog($f) -eq 'OK'){[Console]::Out.Write($d.SelectedPath)}`
+    : `$d=New-Object System.Windows.Forms.OpenFileDialog; $d.Title=$env:VR_TITLE; $d.Filter='Programs (*.exe)|*.exe|All files (*.*)|*.*'; if($env:VR_START){$d.InitialDirectory=[IO.Path]::GetDirectoryName($env:VR_START)}; if($d.ShowDialog($f) -eq 'OK'){[Console]::Out.Write($d.FileName)}`;
+  const script = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.Form -Property @{TopMost=$true}; ${ps}`;
+  const r = await run('powershell', ['-NoProfile', '-STA', '-Command', script], { env: { ...process.env, VR_TITLE: title, VR_START: start || '' } });
+  const p = r.stdout.toString('utf8').trim();
+  return p || null;
+}
 
 /** Returns a list of problems with the ffmpeg install (empty = OK). */
 export async function checkTools() {
