@@ -2,6 +2,7 @@ import { spawn, ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import type { Encoder } from './settings.js';
+import { describeStreams } from './tracks.js';
 
 export const running = new Set<ChildProcess>();
 export const BIN = { ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' };
@@ -33,9 +34,9 @@ export async function checkTools() {
   return issues;
 }
 
-export function run(cmd: string, args: string[], opts: { onStdout?: (b: Buffer) => void; env?: NodeJS.ProcessEnv } = {}) {
+export function run(cmd: string, args: string[], opts: { onStdout?: (b: Buffer) => void; env?: NodeJS.ProcessEnv; cwd?: string } = {}) {
   return new Promise<{ code: number; stdout: Buffer; stderr: string }>((resolve, reject) => {
-    const p = spawn(cmd, args, { windowsHide: true, env: opts.env });
+    const p = spawn(cmd, args, { windowsHide: true, env: opts.env, cwd: opts.cwd });
     running.add(p);
     const out: Buffer[] = [];
     let err = '';
@@ -92,6 +93,7 @@ export async function probe(file: string) {
     codec: v.codec_name as string, width: v.width as number, height: v.height as number, fps, duration, bitrate: Math.round(bitrate), vbitrate,
     acodec: (a?.codec_name ?? null) as string | null, pix_fmt: (v.pix_fmt ?? null) as string | null,
     abitrate: Math.round(abr), achannels: a ? +a.channels || 2 : 0, audio_lossless: lossless,
+    streams: JSON.stringify(describeStreams(streams)),
   };
 }
 
@@ -185,7 +187,7 @@ export async function deepCheck(file: string, onStdout?: (b: Buffer) => void) {
 /** Rewrap streams into a fresh MKV, regenerating timestamps/index and dropping corrupt packets. */
 export function remuxArgs(src: string, out: string) {
   return ['-hide_banner', '-v', 'error', '-y', '-fflags', '+genpts+discardcorrupt', '-err_detect', 'ignore_err', '-i', src,
-    '-map', '0:v:0', '-map', '0:a?', '-map', '0:s?', '-c', 'copy', '-max_muxing_queue_size', '4096', '-progress', 'pipe:1', '-nostats', out];
+    '-map', '0:v:0', '-map', '0:a?', '-map', '0:s?', '-map', '0:t?', '-c', 'copy', '-max_muxing_queue_size', '4096', '-progress', 'pipe:1', '-nostats', out];
 }
 
 const MP4_AUDIO = new Set(['aac', 'mp3', 'ac3', 'eac3', 'opus', 'alac']);
@@ -196,6 +198,8 @@ export interface EncOpts {
   acodec?: string | null; abitrate?: number | null; achannels?: number | null; audioCodec?: 'aac' | 'opus'; audioTarget?: number;
   subs?: boolean; ss?: number; t?: number; noAudio?: boolean; videoCopy?: boolean;
   fps?: number; maxHeight?: number; maxFps?: number; hwdec?: boolean; repair?: boolean; progress?: boolean;
+  /** Per-track audio/subtitle/attachment args from tracks.ts; replaces the simple all-tracks handling. */
+  trackArgs?: string[];
 }
 
 /** Should the audio be re-encoded (incompatible, lossless, or just oversized)? */
@@ -215,8 +219,9 @@ export function encodeArgs(o: EncOpts) {
   a.push('-i', o.src);
   if (o.t != null) a.push('-t', String(o.t));
   a.push('-map', '0:v:0');
-  if (!o.noAudio) a.push('-map', '0:a?');
-  if (o.container === 'mkv' && o.subs) a.push('-map', '0:s?', '-c:s', 'copy');
+  const legacy = !o.trackArgs;
+  if (legacy && !o.noAudio) a.push('-map', '0:a?');
+  if (legacy && o.container === 'mkv' && o.subs) a.push('-map', '0:s?', '-c:s', 'copy');
   a.push('-map_metadata', '0', '-map_chapters', '0');
   if (o.videoCopy) a.push('-c:v', 'copy');
   else {
@@ -230,7 +235,8 @@ export function encodeArgs(o: EncOpts) {
     else a.push('-c:v', 'libsvtav1', '-preset', '8', '-crf', q, '-pix_fmt', 'yuv420p10le');
     if (o.container === 'mp4' && o.enc !== 'libsvtav1') a.push('-tag:v', 'hvc1');
   }
-  if (!o.noAudio) {
+  if (o.trackArgs) a.push(...o.trackArgs);
+  else if (!o.noAudio) {
     if (audioNeedsReencode(o)) {
       const br = Math.round((o.audioTarget || 160000) / 1000);
       a.push('-c:a', o.audioCodec === 'opus' ? 'libopus' : 'aac', '-b:a', `${br}k`);

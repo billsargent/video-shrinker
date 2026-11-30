@@ -100,3 +100,8 @@ fieldset.dangerzone { border-color:var(--bad); } fieldset.dangerzone legend { co
 .helpgrid section { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
 @media (max-width:700px) { .helpgrid { grid-template-columns:1fr; } }
 .dhead { margin-bottom:0; }
+.langbox { display:flex; flex-direction:column; gap:8px; border-top:1px solid var(--line); padding-top:10px; }
+button.chipbtn { padding:2px 10px; border-radius:99px; font-size:12px; }
+.atracks { display:inline-flex; gap:4px; flex-wrap:wrap; }
+.atrack { padding:0 6px; border-radius:4px; background:#222733; font-size:11px; cursor:help; }
+.atrack.keep { color:var(--ok); } .atrack.shrink { color:#4fd1c5; } .atrack.drop { color:var(--bad); text-decoration:line-through; }

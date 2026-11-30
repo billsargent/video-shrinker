@@ -10,6 +10,7 @@ import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, set
 import { buildDupes, autoPlan } from './dupes.js';
 import { dispose } from './dispose.js';
 import { calibration } from './scorer.js';
+import { modelReady, MODEL_PATH, MODEL_URL } from './tracks.js';
 import { thumb, checkTools, applyBin, pickPath, frameAt, streamArgs, BIN } from './ff.js';
 
 const PORT = 5174;
@@ -58,7 +59,7 @@ app.post('/api/scan', async () => {
 
 const SORTS = new Set(['priority', 'size', 'pred_saving', 'bpp', 'duration', 'path', 'updated', 'new_size', 'abitrate', 'done_at']);
 const FILE_COLS = `id,path,size,status,decision,reason,codec,src_codec,width,height,fps,duration,bitrate,bpp,pred_saving,priority,quality,vmaf,encoder,
-  orig_size,new_size,orig_path,error,health,health_issue,fix,acodec,abitrate,achannels,audio_lossless,done_at`;
+  orig_size,new_size,orig_path,error,health,health_issue,fix,acodec,abitrate,achannels,audio_lossless,done_at,audio_plan,track_notes`;
 app.get('/api/files', async (req) => {
   const p = req.query as any;
   const where: string[] = [], args: any[] = [];
@@ -114,6 +115,31 @@ app.post('/api/reset-db', async () => {
   state.dupesDirty = false;
   log(`Database reset: ${n} file records cleared (settings kept)`);
   return { cleared: n };
+});
+
+// ---- speech model for audio-language detection ----
+let modelDownload: { pct: number; error?: string } | null = null;
+app.get('/api/whisper', async () => ({ ready: modelReady(), downloading: modelDownload }));
+app.post('/api/whisper/download', async () => {
+  if (modelReady() || modelDownload) return { ok: true };
+  modelDownload = { pct: 0 };
+  (async () => {
+    const part = MODEL_PATH + '.part';
+    try {
+      await fsp.mkdir(path.dirname(MODEL_PATH), { recursive: true });
+      const res = await fetch(MODEL_URL);
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      const total = +(res.headers.get('content-length') || 0);
+      const out = fs.createWriteStream(part);
+      let got = 0;
+      for await (const chunk of res.body as any) { got += chunk.length; if (total) modelDownload!.pct = (got / total) * 100; if (!out.write(chunk)) await new Promise<void>((r) => out.once('drain', () => r())); }
+      await new Promise<void>((r, j) => out.end((e?: any) => (e ? j(e) : r())));
+      await fsp.rename(part, MODEL_PATH);
+      log('Speech model downloaded – audio language detection ready');
+      modelDownload = null;
+    } catch (e: any) { fs.rmSync(part, { force: true }); modelDownload = { pct: 0, error: e.message }; log('Speech model download failed: ' + e.message); }
+  })();
+  return { ok: true };
 });
 
 app.get('/api/settings', async () => getSettings());

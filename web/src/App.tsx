@@ -189,14 +189,14 @@ function Files({ onPlay }: { onPlay: PlayFn }) {
               <td><button className="play" title="Play / compare" onClick={() => onPlay(r)}>▶</button></td>
               <td title={r.path} className="name">{base(r.path)}</td>
               <td className="small">{r.codec} {r.width ? `${r.width}×${r.height}` : ''} <span className="muted">{r.bpp ? r.bpp.toFixed(3) + ' bpp' : ''}</span></td>
-              <td className={`small ${r.audio_lossless || r.abitrate > 400000 ? 'warnc' : ''}`}>{r.acodec ? `${r.acodec} ${Math.round(r.abitrate / 1000)}k${r.achannels > 2 ? ` ${r.achannels}ch` : ''}` : '—'}</td>
+              <td className="small"><AudioCell r={r} /></td>
               <td>{fmtD(r.duration)}</td>
               <td>{fmtB(r.size)}</td>
               <td>{pct(r.pred_saving)}</td>
               <td><span className={`tag ${r.status}`}>{r.status}{r.status === 'analyzed' && r.decision !== 'encode' ? ` · ${r.decision}` : ''}</span></td>
               <td className="small">{r.status === 'done'
                 ? `${fmtB(r.orig_size)} → ${fmtB(r.new_size)} (−${pct(1 - r.new_size / r.orig_size)}) · ${r.encoder}${r.quality ? ` q${r.quality}` : ''}${r.vmaf ? ` · VMAF ${r.vmaf.toFixed(1)}` : ''}`
-                : r.error || r.health_issue || r.reason}</td>
+                : r.error || r.health_issue || r.reason}{r.track_notes && <div className={r.track_notes.includes('⚠') ? 'warnc' : 'muted'}>{r.track_notes}</div>}</td>
               <td className="acts">
                 <button title="Force encode" onClick={() => act(r.id, 'encode')}>⚡</button>
                 <button title="Skip" onClick={() => act(r.id, 'skip')}>✕</button>
@@ -209,6 +209,18 @@ function Files({ onPlay }: { onPlay: PlayFn }) {
       </table>
     </>
   );
+}
+
+/** Per-track audio summary: e.g. "jpn flac→opus ✓  eng aac ✗" with the reasons on hover. */
+function AudioCell({ r }: { r: any }) {
+  let plan: any[] = [];
+  try { plan = r.audio_plan ? JSON.parse(r.audio_plan) : []; } catch {}
+  if (!plan.length) return <span className={r.audio_lossless || r.abitrate > 400000 ? 'warnc' : ''}>{r.acodec ? `${r.acodec} ${Math.round((r.abitrate || 0) / 1000)}k` : '—'}</span>;
+  return <span className="atracks">{plan.map((p) => (
+    <span key={p.aidx} className={`atrack ${p.keep ? (p.reencode ? 'shrink' : 'keep') : 'drop'}`} title={`${p.why}${p.heard ? ` · heard: ${p.heard}` : ''}${p.reencode ? ` · re-encode to ${Math.round(p.target / 1000)}k` : ''}`}>
+      {p.lang}{p.heard ? '🎧' : ''}{p.keep ? (p.reencode ? ' ↓' : ' ✓') : ' ✗'}
+    </span>
+  ))}</span>;
 }
 
 // ───────────────────────── Health ─────────────────────────
@@ -518,6 +530,38 @@ function PathInput({ value, onChange, kind = 'folder', title, placeholder }: { v
   );
 }
 
+const LANG_NAMES: Record<string, string> = { jpn: 'Japanese', eng: 'English', zho: 'Chinese', kor: 'Korean', spa: 'Spanish', fra: 'French', deu: 'German', ita: 'Italian', por: 'Portuguese', rus: 'Russian' };
+function AudioLangs({ s, set, chk }: { s: any; set: (k: string, v: any) => void; chk: (k: string) => any }) {
+  const [w, setW] = useState<any>(null);
+  const refresh = () => api('/whisper').then(setW).catch(() => {});
+  useEffect(() => { refresh(); const t = setInterval(refresh, 1500); return () => clearInterval(t); }, []);
+  const langs: string[] = s.keepAudioLangs || [];
+  const toggle = (l: string) => set('keepAudioLangs', langs.includes(l) ? langs.filter((x) => x !== l) : [...langs, l]);
+  return (
+    <div className="langbox">
+      <div><b>Audio languages to keep</b> <span className="muted small">— only applies to files with 2+ audio tracks; a file's only track is never removed</span></div>
+      <div className="row" style={{ marginBottom: 0 }}>
+        <button className={!langs.length ? 'on' : ''} onClick={() => set('keepAudioLangs', [])}>Keep all</button>
+        <button onClick={() => set('keepAudioLangs', ['jpn'])}>Japanese only</button>
+        <button onClick={() => set('keepAudioLangs', ['jpn', 'eng'])}>Japanese + English</button>
+        <span className="muted small">or pick:</span>
+        {Object.entries(LANG_NAMES).map(([k, n]) => <button key={k} className={`chipbtn ${langs.includes(k) ? 'on' : ''}`} onClick={() => toggle(k)}>{n}</button>)}
+      </div>
+      {langs.length > 0 && <>
+        <label>{chk('detectAudioLang')} Listen to each track to verify its language (labels are often wrong) – uses a local speech model, a few seconds per track</label>
+        {s.detectAudioLang && (w?.ready ? <span className="pill ok">Speech model ready</span>
+          : w?.downloading && !w.downloading.error ? <span className="pill warn">Downloading speech model… {w.downloading.pct.toFixed(0)}%</span>
+          : <div className="row" style={{ marginBottom: 0 }}><span className="pill bad">Speech model not installed{w?.downloading?.error ? ` (${w.downloading.error})` : ''}</span>
+              <button onClick={() => api('/whisper/download', {}).then(refresh)}>Download (≈140 MB)</button>
+              <span className="muted small">Without it, only the track labels are used.</span></div>)}
+        <label>{chk('keepCommentary')} Keep commentary tracks (detected by track title)</label>
+        <p className="muted small">If a track's language can't be determined it is kept. If no track matches your list, all tracks are kept. Correct language tags are written to the new file.
+          Changes apply to files analyzed after saving – use <b>Re-check skipped</b> / <b>↻ Re-analyze</b> for files already analyzed.</p>
+      </>}
+    </div>
+  );
+}
+
 function SettingsView() {
   const [s, setS] = useState<any>(null);
   const [saved, setSaved] = useState(false);
@@ -557,6 +601,7 @@ function SettingsView() {
       <fieldset><legend>Audio</legend>
         <label>Re-encode lossless / oversized audio to{sel('audioCodec', [['aac', 'AAC (most compatible)'], ['opus', 'Opus (smaller, MKV recommended)']])}</label>
         <label>Target bitrate for stereo (kbps) <span className="muted small">— surround scales up; tracks above 1.3× this are shrunk</span>{num('audioKbps', 16)}</label>
+        <AudioLangs s={s} set={set} chk={chk} />
       </fieldset>
       <fieldset><legend>Smart analysis</legend>
         <label>{chk('useSampling')} Test-encode borderline files and check quality with VMAF</label>

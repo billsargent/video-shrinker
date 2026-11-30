@@ -7,6 +7,7 @@ import { probe, quickHash, frameHashes, run, killAll, encodeArgs, remuxArgs, tai
 import { score } from './scorer.js';
 import { sample } from './sampler.js';
 import { dispose } from './dispose.js';
+import { planAudio, trackArgs, type Streams, type APlan } from './tracks.js';
 import { buildDupes } from './dupes.js';
 
 export type Phase = 'analyze' | 'hash' | 'check' | 'encode' | 'repair';
@@ -166,9 +167,11 @@ async function analyze(r: Row, alive: () => boolean, job: Job) {
       job.stage = 'checking end of file'; job.pct = 70;
       if (!(await tailCheck(r.path, p.duration))) return void (alive() && markBroken(r, 'broken', 'end of file unreadable (truncated or corrupt)', 'remux', base));
     }
-    const sc = score(p, st.size, s, !!r.encoded_by_us);
+    const streams: Streams = JSON.parse(p.streams);
+    const ap = await planAudio(r.path, p.duration, streams, s, s.container, (m) => (job.stage = m));
+    const sc = score(p, st.size, s, !!r.encoded_by_us, ap);
     if (!alive()) return;
-    update(r.id, { ...base, bpp: sc.bpp, pred_saving: sc.pred, priority: sc.priority, decision: sc.decision, reason: sc.reason, error: null,
+    update(r.id, { ...base, audio_plan: JSON.stringify(ap.plan), bpp: sc.bpp, pred_saving: sc.pred, priority: sc.priority, decision: sc.decision, reason: sc.reason, error: null,
       health: r.health === 'repaired' ? 'repaired' : null, fix: null, health_issue: r.health === 'repaired' ? r.health_issue : null, status: sc.decision === 'skip' ? 'skipped' : 'analyzed' });
   } catch (e) {
     if (alive()) update(r.id, { status: 'failed', decision: 'skip', error: errMsg(e) });
@@ -201,17 +204,33 @@ async function checkJob(r: Row, alive: () => boolean, job: Job) {
 }
 
 /** Run an ffmpeg job with progress, retrying without hw decode, then without subtitles. */
-/** Run an ffmpeg job with progress, retrying without hw decode, then without subtitles. */
-async function encodeWithRetries(r: Row, o: EncOpts, job: Job, alive: () => boolean, label: string) {
-  const tries = [{ hwdec: !!o.hwdec, subs: true }, { hwdec: false, subs: true }, { hwdec: false, subs: false }]
-    .filter((t, i, a) => a.findIndex((x) => x.hwdec === t.hwdec && x.subs === t.subs) === i);
+/** Stream layout + audio plan for a file; older rows (analyzed before per-track handling) are probed on the fly. */
+async function getTracks(r: Row, s: Settings, job: Job): Promise<{ st: Streams; plan: APlan[] }> {
+  if (r.streams && r.audio_plan) return { st: JSON.parse(r.streams), plan: JSON.parse(r.audio_plan) };
+  const p = await probe(r.path);
+  const st: Streams = JSON.parse(p.streams);
+  const ap = await planAudio(r.path, p.duration, st, s, s.container, (m) => (job.stage = m));
+  update(r.id, { streams: p.streams, audio_plan: JSON.stringify(ap.plan) });
+  return { st, plan: ap.plan };
+}
+
+/**
+ * Run an ffmpeg job with progress. Retries step down gently: software decode, then without attachments,
+ * then without subtitles – whatever had to be dropped comes back as notes so it's visible on the file.
+ */
+async function encodeWithRetries(r: Row, o: EncOpts, job: Job, alive: () => boolean, label: string, tracks: { st: Streams; plan: APlan[] }): Promise<string[]> {
+  const s = getSettings();
+  const all = [{ hwdec: !!o.hwdec, subs: true, attach: true }, { hwdec: false, subs: true, attach: true }, { hwdec: false, subs: true, attach: false }, { hwdec: false, subs: false, attach: false }];
+  const tries = all.filter((t, i) => all.findIndex((x) => x.hwdec === t.hwdec && x.subs === t.subs && x.attach === t.attach) === i)
+    .filter((t) => (t.attach || tracks.st.attachments > 0) && (t.subs || tracks.st.subs.length > 0)); // skip variants that change nothing
   let err = '';
   for (const [i, t] of tries.entries()) {
-    job.stage = label + (i ? ` (retry ${i}: ${t.hwdec ? '' : 'sw decode'}${t.subs ? '' : ', no subs'})` : '');
+    job.stage = label + (i ? ` (retry ${i}: ${[t.hwdec ? '' : 'sw decode', t.attach ? '' : 'no fonts', t.subs ? '' : 'no subs'].filter(Boolean).join(', ')})` : '');
     job.pct = 0;
-    const res = await run(BIN.ffmpeg, encodeArgs({ ...o, ...t, progress: true }), { onStdout: progressParser(r.duration, (pct, sp) => { job.pct = pct; job.speed = sp; }) });
-    if (res.code === 0) return;
-    if (!alive()) return;
+    const ta = trackArgs(tracks.st, tracks.plan, o.container, s, t);
+    const res = await run(BIN.ffmpeg, encodeArgs({ ...o, hwdec: t.hwdec, trackArgs: ta.args, progress: true }), { onStdout: progressParser(r.duration, (pct, sp) => { job.pct = pct; job.speed = sp; }) });
+    if (res.code === 0) return ta.notes;
+    if (!alive()) return [];
     err = res.stderr.trim().split('\n').slice(-3).join(' ');
   }
   throw new Error(err || 'ffmpeg failed');
@@ -297,8 +316,9 @@ async function encodeJob(r: Row, alive: () => boolean, job: Job) {
     const tmp = tmpFor(r, ext);
     update(r.id, { tmp_path: tmp });
     const o = { ...baseOpts(r, s, tmp), enc, q: qv, videoCopy: audioOnly };
-    if (audioOnly && !audioNeedsReencode(o)) throw new Error('audio no longer above target');
-    await encodeWithRetries(r, o, job, alive, audioOnly ? 'shrinking audio (video copied)' : `encoding ${enc} q${qv}`);
+    const tracks = await getTracks(r, s, job);
+    if (audioOnly && !tracks.plan.some((p) => !p.keep || p.reencode)) throw new Error('no audio changes left to make');
+    const notes = await encodeWithRetries(r, o, job, alive, audioOnly ? 'audio only (video copied)' : `encoding ${enc} q${qv}`, tracks);
     if (!alive()) return;
 
     job.stage = 'verifying'; job.pct = 100;
@@ -318,7 +338,7 @@ async function encodeJob(r: Row, alive: () => boolean, job: Job) {
     const qh = await quickHash(target, newSize).catch(() => null);
     commitDone(r, target, mtime, origPath, newSize, {
       quality: audioOnly ? null : qv, encoder: audioOnly ? 'copy' : enc, vmaf: vm, codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate,
-      abitrate: p2.abitrate, acodec: p2.acodec, audio_lossless: p2.audio_lossless, qhash: qh, reason: audioOnly ? 'audio shrunk' : r.reason,
+      abitrate: p2.abitrate, acodec: p2.acodec, audio_lossless: p2.audio_lossless, qhash: qh, reason: audioOnly ? 'audio-only job' : r.reason, track_notes: notes.join(' · ') || null,
     });
     if (!audioOnly) { const sp = r.duration / ((Date.now() - job.started) / 1000); state.encRate = state.encRate ? state.encRate * 0.8 + sp * 0.2 : sp; }
     log(`Done ${job.name}: ${fmtB(r.size)} → ${fmtB(newSize)} (−${(saving * 100).toFixed(0)}%)${audioOnly ? ' [audio]' : ''}`);
@@ -353,7 +373,7 @@ async function repairJob(r: Row, alive: () => boolean, job: Job) {
       const ext = '.' + s.container;
       const tmp = tmpFor(r, ext);
       update(r.id, { tmp_path: tmp });
-      await encodeWithRetries(p, { ...baseOpts(p, s, tmp), repair: true, hwdec: false }, job, alive, 'repair: re-encoding with error concealment');
+      const notes = await encodeWithRetries(p, { ...baseOpts(p, s, tmp), repair: true, hwdec: false }, job, alive, 'repair: re-encoding with error concealment', await getTracks(p, s, job));
       if (!alive()) return;
       job.stage = 'verifying';
       const p2 = await probe(tmp);
@@ -362,7 +382,7 @@ async function repairJob(r: Row, alive: () => boolean, job: Job) {
       const { target, mtime, origPath } = await finalize(r.id, r.path, tmp, ext, s);
       commitDone(p, target, mtime, origPath, newSize, {
         encoder: s.encoder, quality: s.quality[s.encoder], codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate, duration: p2.duration,
-        reason: 'repaired by re-encode', health: 'repaired', health_issue: `repaired by re-encode (was: ${prev})`, fix: null, checked: 0,
+        reason: 'repaired by re-encode', track_notes: notes.join(' · ') || null, health: 'repaired', health_issue: `repaired by re-encode (was: ${prev})`, fix: null, checked: 0,
       });
       log(`Repaired ${job.name} by re-encode`);
     }
