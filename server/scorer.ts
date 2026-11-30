@@ -30,7 +30,7 @@ export function calibration() {
   return m;
 }
 
-export function score(p: P, size: number, s: Settings, encodedByUs: boolean): Score {
+export function score(p: P, size: number, s: Settings, encodedByUs: boolean, audio: { saved: number; note: string } = { saved: 0, note: '' }): Score {
   const px = p.width * p.height;
   if (!px || !p.duration || !p.vbitrate) return { decision: 'skip', reason: 'unreadable resolution/duration/bitrate', bpp: 0, pred: 0, priority: 0 };
   const bpp = p.vbitrate / (px * p.fps);
@@ -51,16 +51,14 @@ export function score(p: P, size: number, s: Settings, encodedByUs: boolean): Sc
   const factor = s.learn ? calibration().get(p.codec)?.factor ?? 1 : 1;
   const vPred = Math.min(0.95, Math.max(0, (1 - (newBpp / bpp) * reduce) * vshare * factor));
 
-  // --- audio: lossless or oversized tracks ---
-  const aT = audioTarget(s, p.achannels || 2);
-  const audioBig = p.achannels > 0 && (p.audio_lossless === 1 || p.abitrate > aT * 1.3);
-  const aPred = audioBig && p.bitrate ? Math.max(0, (p.abitrate - aT) / p.bitrate) : 0;
-  const aNote = audioBig ? ` + audio ${Math.round(p.abitrate / 1000)}k→${Math.round(aT / 1000)}k` : '';
+  // --- audio: unwanted languages dropped + lossless/oversized tracks shrunk (planned per track in tracks.ts) ---
+  const aPred = p.bitrate ? Math.min(0.95, Math.max(0, audio.saved / p.bitrate)) : 0;
+  const aNote = audio.note ? ` + ${audio.note}` : '';
 
   const pct = (x: number) => `${(x * 100).toFixed(0)}%`;
   const norm = Math.max(1, (p.duration * px) / (1920 * 1080));
   if (vPred < s.minSaving * 0.6) {
-    if (aPred >= 0.05) return { bpp, pred: aPred, priority: (size * aPred) / (p.duration / 20), decision: 'audio', reason: `audio only: ${Math.round(p.abitrate / 1000)}k→${Math.round(aT / 1000)}k saves ~${pct(aPred)}` };
+    if (aPred >= 0.05) return { bpp, pred: aPred, priority: (size * aPred) / (p.duration / 20), decision: 'audio', reason: `audio only: ${audio.note} saves ~${pct(aPred)}` };
     return { ...base, decision: 'skip', reason: `predicted saving only ${pct(vPred)} (${p.codec}, ${bpp.toFixed(3)} bpp)` };
   }
   const pred = Math.min(0.97, vPred + aPred);

@@ -36,6 +36,9 @@ export interface Settings {
   scheduleHardStop: boolean;
   audioCodec: 'aac' | 'opus';
   audioKbps: number; // target for stereo; scaled up for surround
+  keepAudioLangs: string[]; // e.g. ['jpn']; empty = keep every audio track
+  detectAudioLang: boolean; // verify languages by listening (whisper)
+  keepCommentary: boolean;
   scratchDir: string; // '' = app's data/tmp folder
   encodeInScratch: boolean;
 }
@@ -73,6 +76,9 @@ export const defaults: Settings = {
   scheduleHardStop: false,
   audioCodec: 'aac',
   audioKbps: 160,
+  keepAudioLangs: [],
+  detectAudioLang: true,
+  keepCommentary: false,
   scratchDir: '',
   encodeInScratch: false,
 };
