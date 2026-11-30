@@ -1,0 +1,249 @@
+import Fastify from 'fastify';
+import fstatic from '@fastify/static';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { q, tx, THUMB_DIR } from './db.js';
+import { getSettings, saveSettings, scratchDir } from './settings.js';
+import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase } from './queue.js';
+import { buildDupes, autoPlan } from './dupes.js';
+import { dispose } from './dispose.js';
+import { calibration } from './scorer.js';
+import { thumb, checkTools, applyBin, pickPath, frameAt, streamArgs, BIN } from './ff.js';
+
+const PORT = 5174;
+const app = Fastify();
+await recover();
+applyBin(getSettings());
+let toolIssues = await checkTools();
+for (const i of toolIssues) log('⚠ ' + i);
+setInterval(() => { if (!toolIssues.some((i) => i.includes('not found'))) tick(); }, 500);
+
+const idOf = (req: any) => +(req.params as any).id;
+const fileRow = (id: number) => q.get('SELECT * FROM files WHERE id=?', id);
+
+app.get('/api/health', async () => ({ issues: toolIssues }));
+app.get('/api/state', async () => snapshot());
+app.get('/api/events', (req, reply) => {
+  reply.hijack();
+  reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+  const send = () => reply.raw.write(`data: ${JSON.stringify(snapshot())}\n\n`);
+  send();
+  const t = setInterval(send, 1000);
+  req.raw.on('close', () => clearInterval(t));
+});
+
+app.post('/api/pick', async (req) => {
+  const { kind, title, start } = req.body as any;
+  return { path: await pickPath(kind === 'file' ? 'file' : 'folder', title || 'Choose', start) };
+});
+
+app.post('/api/control', async (req) => {
+  const { action, phase = 'all' } = req.body as { action: string; phase?: Phase | 'all' };
+  if (phase !== 'all' && !PHASES.includes(phase)) throw new Error('unknown phase');
+  if (action === 'start') setPhase(phase, true);
+  else if (action === 'pause') setPhase(phase, false);
+  else if (action === 'stop') await stopNow();
+  return snapshot();
+});
+
+app.post('/api/scan', async () => {
+  const { folders } = getSettings();
+  if (!folders.length) throw new Error('Add folders in Settings first');
+  if (state.scanning) throw new Error('Already loading');
+  scan(folders).catch((e) => log('Load failed: ' + e.message));
+  return { ok: true };
+});
+
+const SORTS = new Set(['priority', 'size', 'pred_saving', 'bpp', 'duration', 'path', 'updated', 'new_size', 'abitrate', 'done_at']);
+const FILE_COLS = `id,path,size,status,decision,reason,codec,src_codec,width,height,fps,duration,bitrate,bpp,pred_saving,priority,quality,vmaf,encoder,
+  orig_size,new_size,orig_path,error,health,health_issue,fix,acodec,abitrate,achannels,audio_lossless,done_at`;
+app.get('/api/files', async (req) => {
+  const p = req.query as any;
+  const where: string[] = [], args: any[] = [];
+  if (p.status) { where.push('status=?'); args.push(p.status); }
+  if (p.decision) { where.push('decision=?'); args.push(p.decision); }
+  if (p.codec) { where.push('codec=?'); args.push(p.codec); }
+  if (p.q) { where.push('path LIKE ?'); args.push(`%${p.q}%`); }
+  const w = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const sort = SORTS.has(p.sort) ? p.sort : 'priority';
+  const dir = p.dir === 'asc' ? 'ASC' : 'DESC';
+  const limit = Math.min(500, +p.limit || 100), offset = +p.offset || 0;
+  const rows = q.all(`SELECT ${FILE_COLS} FROM files ${w} ORDER BY ${sort} ${dir} NULLS LAST LIMIT ? OFFSET ?`, ...args, limit, offset);
+  const total = q.get(`SELECT COUNT(*) n FROM files ${w}`, ...args)!.n;
+  return { rows, total };
+});
+
+app.post('/api/files/:id', async (req) => {
+  const id = idOf(req);
+  const { action } = req.body as any;
+  const guard = `AND status NOT IN ('encoding','analyzing')`;
+  if (action === 'encode') q.run(`UPDATE files SET status='analyzed', decision='encode', priority=1e18, reason='forced' WHERE id=? ${guard} AND status<>'new'`, id);
+  else if (action === 'skip') q.run(`UPDATE files SET status='skipped', reason='skipped manually' WHERE id=? ${guard}`, id);
+  else if (action === 'reanalyze') q.run(`UPDATE files SET status='new', encoded_by_us=0, health=NULL, fix=NULL WHERE id=? ${guard}`, id);
+  else if (action === 'ignore') q.run(`UPDATE files SET status='skipped', reason='ignored problem', health='ignored' WHERE id=? ${guard}`, id);
+  return { ok: true };
+});
+
+app.post('/api/repair', async (req) => {
+  const { ids, fix } = req.body as { ids: number[] | 'all'; fix?: 'remux' | 'reencode' };
+  return { queued: queueRepair(ids, fix === 'remux' || fix === 'reencode' ? fix : undefined) };
+});
+app.post('/api/requeue-skipped', async () => ({ changed: requeueSkipped() }));
+app.post('/api/retry-failed', async () => ({ changed: q.run(`UPDATE files SET status='new', error=NULL WHERE status='failed'`).changes }));
+
+app.post('/api/reveal/:id', async (req) => {
+  const r = fileRow(idOf(req));
+  const which = (req.query as any).which;
+  const p = which === 'orig' ? r?.orig_path : r?.path;
+  if (p) spawn('explorer', [`/select,"${path.normalize(p)}"`], { detached: true, windowsVerbatimArguments: true }).on('error', () => {});
+  return { ok: true };
+});
+
+app.post('/api/reset-db', async () => {
+  await stopNow(); // cancel jobs, clean temp files, all steps off
+  if (state.scanning) throw new Error('A load is in progress – wait for it to finish');
+  const n = q.get('SELECT COUNT(*) n FROM files')!.n;
+  q.run('DELETE FROM dupes');
+  q.run('DELETE FROM dupe_ignore');
+  q.run('DELETE FROM files');
+  q.run('VACUUM');
+  for (const f of fs.readdirSync(THUMB_DIR)) fs.rmSync(path.join(THUMB_DIR, f), { force: true });
+  state.encRate = 0;
+  state.dupesDirty = false;
+  log(`Database reset: ${n} file records cleared (settings kept)`);
+  return { cleared: n };
+});
+
+app.get('/api/settings', async () => getSettings());
+app.post('/api/settings', async (req) => {
+  const s = saveSettings(req.body as any);
+  applyBin(s);
+  toolIssues = await checkTools();
+  return s;
+});
+
+// ---- duplicates ----
+app.get('/api/dupes', async () => {
+  const rows = q.all(`SELECT d.grp,d.sim,d.kind,f.id,f.path,f.size,f.codec,f.width,f.height,f.duration,f.bitrate,f.status,f.orig_path
+    FROM dupes d JOIN files f ON f.id=d.file_id ORDER BY d.grp, f.width*f.height DESC, f.size DESC`);
+  const groups = new Map<number, any[]>();
+  for (const r of rows) { let g = groups.get(r.grp); if (!g) groups.set(r.grp, (g = [])); g.push(r); }
+  const list = [...groups.values()].filter((g) => g.length > 1)
+    .map((files) => ({ grp: files[0].grp, files, waste: files.reduce((a, f) => a + f.size, 0) - Math.max(...files.map((f) => f.size)) }))
+    .sort((a, b) => b.waste - a.waste);
+  return { groups: list, ignoredPairs: q.get('SELECT COUNT(*) n FROM dupe_ignore')!.n };
+});
+app.post('/api/dupes/ignore', async (req) => {
+  const { grp } = req.body as { grp: number };
+  const ids = q.all('SELECT file_id FROM dupes WHERE grp=? ORDER BY file_id', grp).map((r) => r.file_id as number);
+  tx(() => {
+    for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) q.run('INSERT OR IGNORE INTO dupe_ignore(a,b) VALUES(?,?)', ids[i], ids[j]);
+    q.run('DELETE FROM dupes WHERE grp=?', grp);
+  });
+  log(`Duplicate group of ${ids.length} files marked as not duplicates`);
+  return { ok: true };
+});
+app.post('/api/dupes/unignore', async () => {
+  const n = q.run('DELETE FROM dupe_ignore').changes;
+  const groups = await buildDupes();
+  log(`Restored ${n} ignored duplicate pairs`);
+  return { restored: n, groups };
+});
+app.post('/api/dupes/rebuild', async () => ({ groups: await buildDupes() }));
+
+async function removeFiles(ids: number[]) {
+  const s = getSettings();
+  const mode = s.originals === 'replace' ? 'recycle' : s.originals;
+  const done: number[] = [], errors: string[] = [];
+  for (const id of ids) {
+    const r = fileRow(id);
+    if (!r || r.status === 'encoding' || r.status === 'analyzing') continue;
+    try {
+      await dispose(r.path, mode, s);
+      q.run('DELETE FROM files WHERE id=?', id);
+      q.run('DELETE FROM dupes WHERE file_id=?', id);
+      q.run('DELETE FROM dupe_ignore WHERE a=? OR b=?', id, id); // ids can be reused later
+      done.push(id);
+      log(`Removed (${mode}): ${r.path}`);
+    } catch (e: any) { errors.push(`${path.basename(r.path)}: ${e.message}`); }
+  }
+  return { done, errors };
+}
+app.post('/api/remove', async (req) => removeFiles((req.body as any).ids));
+app.post('/api/dupes/remove', async (req) => removeFiles((req.body as any).ids));
+app.post('/api/dupes/auto', async (req) => {
+  const { mode, dryRun } = req.body as { mode: 'exact' | 'all'; dryRun?: boolean };
+  const plan = autoPlan(mode === 'all' ? 'all' : 'exact');
+  if (dryRun) return { groups: plan.groups, files: plan.remove.length, bytes: plan.bytes };
+  return { ...(await removeFiles(plan.remove)), bytes: plan.bytes };
+});
+
+// ---- insights ----
+app.get('/api/insights', async () => {
+  const history = q.all(`SELECT date(COALESCE(done_at,updated)/1000,'unixepoch','localtime') d, COUNT(*) n, SUM(COALESCE(orig_size,0)-COALESCE(new_size,0)) saved
+    FROM files WHERE status='done' GROUP BY d ORDER BY d`);
+  const codecs = q.all(`SELECT COALESCE(src_codec,codec,'unknown') codec, COUNT(*) n, SUM(COALESCE(orig_size,size)) bytes,
+    SUM(status='done') done, SUM(CASE WHEN status='done' THEN orig_size-new_size ELSE 0 END) saved FROM files GROUP BY 1 ORDER BY bytes DESC LIMIT 12`);
+  const dirs = new Map<string, { n: number; saved: number; orig: number }>();
+  for (const r of q.all(`SELECT path,orig_size,new_size FROM files WHERE status='done'`)) {
+    const d = path.dirname(r.path);
+    const e = dirs.get(d) || { n: 0, saved: 0, orig: 0 };
+    e.n++; e.saved += r.orig_size - r.new_size; e.orig += r.orig_size;
+    dirs.set(d, e);
+  }
+  const folders = [...dirs.entries()].map(([dir, v]) => ({ dir, ...v })).sort((a, b) => b.saved - a.saved).slice(0, 15);
+  const audio = q.get(`SELECT COUNT(*) n, SUM(abitrate*duration/8) bytes FROM files WHERE status<>'done' AND (audio_lossless=1 OR abitrate>320000)`);
+  const calib = [...calibration().entries()].map(([codec, v]) => ({ codec, ...v }));
+  const reasons = q.all(`SELECT CASE WHEN reason LIKE 'predicted saving only%' THEN 'predicted too small' WHEN reason LIKE 'VMAF%' THEN 'quality target not reachable'
+    WHEN reason LIKE 'test: only%' OR reason LIKE 'only %' THEN 'saving too small after test' WHEN reason LIKE 'smaller than%' THEN 'file too small'
+    WHEN reason LIKE 'already encoded%' THEN 'already encoded' ELSE COALESCE(reason,'other') END r, COUNT(*) n FROM files WHERE status='skipped' GROUP BY 1 ORDER BY n DESC LIMIT 8`);
+  return { history, codecs, folders, audio, calib, reasons };
+});
+
+// ---- media: thumbnails, stills, streaming player ----
+app.get('/api/thumb/:id', async (req, reply) => {
+  const id = idOf(req);
+  const r = fileRow(id);
+  if (!r) return reply.code(404).send();
+  const out = path.join(THUMB_DIR, `${id}_${r.size}.jpg`);
+  if (!fs.existsSync(out)) { try { await thumb(r.path, (r.duration || 10) * 0.3, out); } catch { return reply.code(404).send(); } }
+  return reply.type('image/jpeg').header('cache-control', 'max-age=3600').send(fs.createReadStream(out));
+});
+
+app.get('/api/frame/:id', async (req, reply) => {
+  const id = idOf(req);
+  const { which = 'cur', t = '0' } = req.query as any;
+  const r = fileRow(id);
+  const p = which === 'orig' ? r?.orig_path : r?.path;
+  if (!r || !p || !fs.existsSync(p)) return reply.code(404).send('not available');
+  const out = path.join(scratchDir(), `f_${id}_${which}_${Date.now()}.jpg`);
+  try { await frameAt(p, +t || 0, r.width || 1280, r.height || 720, out); } catch (e: any) { return reply.code(500).send(e.message); }
+  const buf = await fsp.readFile(out);
+  fs.rmSync(out, { force: true });
+  return reply.type('image/jpeg').send(buf);
+});
+
+app.get('/api/stream/:id', (req, reply) => {
+  const r = fileRow(idOf(req));
+  const { which = 'cur', t = '0', transcode } = req.query as any;
+  const p = which === 'orig' ? r?.orig_path : r?.path;
+  if (!r || !p || !fs.existsSync(p)) return reply.code(404).send('not available');
+  const codec = which === 'orig' ? r.src_codec || r.codec : r.codec;
+  const ff = spawn(BIN.ffmpeg, streamArgs(p, +t || 0, codec || '', !!transcode), { windowsHide: true });
+  ff.on('error', () => reply.raw.destroy()); // e.g. ffmpeg missing – don't crash the server
+  reply.hijack();
+  reply.raw.writeHead(200, { 'content-type': 'video/mp4', 'cache-control': 'no-store' });
+  ff.stdout.pipe(reply.raw);
+  ff.stderr.resume();
+  const kill = () => ff.kill('SIGKILL');
+  req.raw.on('close', kill);
+  ff.on('close', () => reply.raw.end());
+});
+
+const webDir = path.resolve('dist/web');
+if (fs.existsSync(webDir)) await app.register(fstatic, { root: webDir });
+
+await app.listen({ port: PORT, host: '127.0.0.1' });
+console.log(`Video Shrinker server on http://localhost:${PORT}`);
