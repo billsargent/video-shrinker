@@ -92,3 +92,4 @@ button.play { padding:2px 8px; color:var(--accent); }
 .wipeline { position:absolute; top:0; bottom:0; width:2px; background:#fff; box-shadow:0 0 4px #000; pointer-events:none; }
 .wl { position:absolute; top:8px; background:rgba(0,0,0,.6); padding:2px 8px; border-radius:4px; font-size:12px; } .wl.l { left:8px; } .wl.r { right:8px; }
 .savebar { position:sticky; bottom:0; background:var(--bg); padding:10px 0; }
+fieldset.dangerzone { border-color:var(--bad); } fieldset.dangerzone legend { color:var(--bad); }

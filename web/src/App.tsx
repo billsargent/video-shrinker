@@ -546,6 +546,16 @@ function SettingsView() {
         <label>ffprobe.exe <span className="muted small">(blank = use PATH)</span><PathInput kind="file" value={s.ffprobePath} placeholder="ffprobe" title="Locate ffprobe.exe" onChange={(v) => set('ffprobePath', v)} /></label>
       </fieldset>
       <label>Extensions<input value={s.extensions.join(', ')} onChange={(e) => set('extensions', e.target.value.split(/[,\s]+/).filter(Boolean))} /></label>
+      <fieldset className="dangerzone"><legend>Danger zone</legend>
+        <p className="muted small">Clears every file record (analysis results, encode history, fingerprints, duplicate groups, problems list, thumbnails).
+          Settings are kept. Your video files and any moved originals are not touched. Afterwards, use <b>Load files</b> to start fresh.</p>
+        <div><button className="danger" onClick={async () => {
+          if (!confirm('Reset the database?\n\nAll running jobs will be cancelled and all file records, history and duplicate data will be cleared.\nSettings and your video files are kept.')) return;
+          if (prompt('Type RESET to confirm') !== 'RESET') return;
+          const r = await api('/reset-db', {});
+          alert(`Database reset – ${r.cleared.toLocaleString()} records cleared.`);
+        }}>Reset database…</button></div>
+      </fieldset>
       <div className="row savebar"><button className="primary" onClick={save}>Save settings</button>{saved && <span className="pill ok">saved</span>}</div>
     </div>
   );
