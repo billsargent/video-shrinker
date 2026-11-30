@@ -99,3 +99,4 @@ fieldset.dangerzone { border-color:var(--bad); } fieldset.dangerzone legend { co
 .helpgrid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
 .helpgrid section { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
 @media (max-width:700px) { .helpgrid { grid-template-columns:1fr; } }
+.dhead { margin-bottom:0; }

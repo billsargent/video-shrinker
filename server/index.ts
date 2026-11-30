@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { q, THUMB_DIR } from './db.js';
+import { q, tx, THUMB_DIR } from './db.js';
 import { getSettings, saveSettings, scratchDir } from './settings.js';
 import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase } from './queue.js';
 import { buildDupes, autoPlan } from './dupes.js';
@@ -106,6 +106,7 @@ app.post('/api/reset-db', async () => {
   if (state.scanning) throw new Error('A load is in progress – wait for it to finish');
   const n = q.get('SELECT COUNT(*) n FROM files')!.n;
   q.run('DELETE FROM dupes');
+  q.run('DELETE FROM dupe_ignore');
   q.run('DELETE FROM files');
   q.run('VACUUM');
   for (const f of fs.readdirSync(THUMB_DIR)) fs.rmSync(path.join(THUMB_DIR, f), { force: true });
@@ -129,9 +130,26 @@ app.get('/api/dupes', async () => {
     FROM dupes d JOIN files f ON f.id=d.file_id ORDER BY d.grp, f.width*f.height DESC, f.size DESC`);
   const groups = new Map<number, any[]>();
   for (const r of rows) { let g = groups.get(r.grp); if (!g) groups.set(r.grp, (g = [])); g.push(r); }
-  return [...groups.values()].filter((g) => g.length > 1)
-    .map((files) => ({ files, waste: files.reduce((a, f) => a + f.size, 0) - Math.max(...files.map((f) => f.size)) }))
+  const list = [...groups.values()].filter((g) => g.length > 1)
+    .map((files) => ({ grp: files[0].grp, files, waste: files.reduce((a, f) => a + f.size, 0) - Math.max(...files.map((f) => f.size)) }))
     .sort((a, b) => b.waste - a.waste);
+  return { groups: list, ignoredPairs: q.get('SELECT COUNT(*) n FROM dupe_ignore')!.n };
+});
+app.post('/api/dupes/ignore', async (req) => {
+  const { grp } = req.body as { grp: number };
+  const ids = q.all('SELECT file_id FROM dupes WHERE grp=? ORDER BY file_id', grp).map((r) => r.file_id as number);
+  tx(() => {
+    for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) q.run('INSERT OR IGNORE INTO dupe_ignore(a,b) VALUES(?,?)', ids[i], ids[j]);
+    q.run('DELETE FROM dupes WHERE grp=?', grp);
+  });
+  log(`Duplicate group of ${ids.length} files marked as not duplicates`);
+  return { ok: true };
+});
+app.post('/api/dupes/unignore', async () => {
+  const n = q.run('DELETE FROM dupe_ignore').changes;
+  const groups = await buildDupes();
+  log(`Restored ${n} ignored duplicate pairs`);
+  return { restored: n, groups };
 });
 app.post('/api/dupes/rebuild', async () => ({ groups: await buildDupes() }));
 
@@ -146,6 +164,7 @@ async function removeFiles(ids: number[]) {
       await dispose(r.path, mode, s);
       q.run('DELETE FROM files WHERE id=?', id);
       q.run('DELETE FROM dupes WHERE file_id=?', id);
+      q.run('DELETE FROM dupe_ignore WHERE a=? OR b=?', id, id); // ids can be reused later
       done.push(id);
       log(`Removed (${mode}): ${r.path}`);
     } catch (e: any) { errors.push(`${path.basename(r.path)}: ${e.message}`); }
