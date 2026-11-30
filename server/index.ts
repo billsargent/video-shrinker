@@ -101,6 +101,20 @@ app.post('/api/reveal/:id', async (req) => {
   return { ok: true };
 });
 
+app.post('/api/reset-db', async () => {
+  await stopNow(); // cancel jobs, clean temp files, all steps off
+  if (state.scanning) throw new Error('A load is in progress – wait for it to finish');
+  const n = q.get('SELECT COUNT(*) n FROM files')!.n;
+  q.run('DELETE FROM dupes');
+  q.run('DELETE FROM files');
+  q.run('VACUUM');
+  for (const f of fs.readdirSync(THUMB_DIR)) fs.rmSync(path.join(THUMB_DIR, f), { force: true });
+  state.encRate = 0;
+  state.dupesDirty = false;
+  log(`Database reset: ${n} file records cleared (settings kept)`);
+  return { cleared: n };
+});
+
 app.get('/api/settings', async () => getSettings());
 app.post('/api/settings', async (req) => {
   const s = saveSettings(req.body as any);
