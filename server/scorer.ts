@@ -22,7 +22,9 @@ export function score(p: { codec: string; width: number; height: number; fps: nu
   const encFactor = s.encoder === 'hevc_amf' ? 1.25 : s.encoder === 'libsvtav1' ? 0.8 : 1;
   const target = 0.05 * Math.pow((1920 * 1080) / px, 0.3) * encFactor;
   const eff = (EFF[p.codec] ?? 1.5) / encFactor;
-  const newBpp = bpp > target ? Math.max(target, bpp / eff) : (bpp / eff) * 1.15;
+  // Above target: we can drop to target quality. At/below target: only the codec-efficiency gain is available
+  // (borderline -> the sampler decides with a real test encode).
+  const newBpp = bpp > target ? Math.max(target, bpp / eff) : bpp / eff;
   const vshare = p.bitrate ? Math.min(1, p.vbitrate / p.bitrate) : 0.9;
   const pred = Math.max(0, (1 - newBpp / bpp) * vshare);
   const priority = (size * pred) / Math.max(1, (p.duration * px) / (1920 * 1080)); // bytes saved per normalised encode second

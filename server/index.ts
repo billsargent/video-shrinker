@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { q, THUMB_DIR } from './db.js';
 import { getSettings, saveSettings } from './settings.js';
-import { state, tick, recover, stopNow, scan, snapshot, log } from './queue.js';
+import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped } from './queue.js';
 import { buildDupes } from './dupes.js';
 import { dispose } from './dispose.js';
 import { thumb, checkTools, applyBin, pickPath } from './ff.js';
@@ -75,6 +75,7 @@ app.post('/api/files/:id', async (req) => {
   return { ok: true };
 });
 
+app.post('/api/requeue-skipped', async () => ({ changed: requeueSkipped() }));
 app.post('/api/retry-failed', async () => ({ changed: q.run(`UPDATE files SET status='new', error=NULL WHERE status='failed'`).changes }));
 
 app.post('/api/reveal/:id', async (req) => {
