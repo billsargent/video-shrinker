@@ -216,6 +216,7 @@ function Files({ onPlay }: { onPlay: PlayFn }) {
 const FIX_LABEL: Record<string, string> = { remux: 'Rebuild container (fast, lossless)', reencode: 'Re-encode with error concealment', none: 'Not repairable here' };
 function Health({ onPlay }: { onPlay: PlayFn }) {
   const [rows, setRows] = useState<any[] | null>(null);
+  const [help, setHelp] = useState(false);
   const load = () => api('/files?status=broken&limit=500&sort=size').then((d) => setRows(d.rows));
   useEffect(() => { load(); const t = setInterval(load, 5000); return () => clearInterval(t); }, []);
   if (!rows) return <p className="muted">Loading…</p>;
@@ -230,7 +231,9 @@ function Health({ onPlay }: { onPlay: PlayFn }) {
         <span>{rows.length} problem files · {fixable.length} repairable</span>
         {fixable.length > 0 && <button className="primary" onClick={() => repair('all')}>🛠 Repair all repairable</button>}
         {rows.some((r) => r.health === 'junk') && <button className="danger" onClick={() => remove(rows.filter((r) => r.health === 'junk').map((r) => r.id))}>Remove all junk</button>}
+        <button className="helpbtn" onClick={() => setHelp(true)}>? What do these mean</button>
       </div>
+      {help && <RepairHelp onClose={() => setHelp(false)} />}
       {!rows.length && <p className="muted">No problems found. 🎉</p>}
       <table>
         <thead><tr><th /><th>File</th><th>Size</th><th>Problem</th><th>Suggested fix</th><th /></tr></thead>
@@ -253,6 +256,45 @@ function Health({ onPlay }: { onPlay: PlayFn }) {
         ))}</tbody>
       </table>
     </>
+  );
+}
+
+function RepairHelp({ onClose }: { onClose: () => void }) {
+  useEffect(() => { const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose(); addEventListener('keydown', k); return () => removeEventListener('keydown', k); }, []);
+  return (
+    <div className="modal" onClick={onClose}>
+      <div className="modalbox help" onClick={(e) => e.stopPropagation()}>
+        <div className="row"><b className="grow">Repair options explained</b><button onClick={onClose}>✕</button></div>
+        <p><b>🛠 Repair</b> isn't a third method – it runs whatever is in that row's <b>Suggested fix</b> column.
+          The <b>remux</b> and <b>re-encode</b> buttons force a specific method instead.</p>
+        <div className="helpgrid">
+          <section>
+            <h4>Remux <span className="muted small">— rebuild container (fast, lossless)</span></h4>
+            <p>Copies the existing video and audio into a fresh MKV without re-encoding, so there's no quality loss.
+              Drops corrupt packets, regenerates timestamps and writes a new index and duration. Takes seconds, even for big files.</p>
+            <p className="good">✓ Fixes: missing duration, files you can't seek in, timestamp errors, cut-off endings (the new file ends where the real data stops).</p>
+            <p className="warnc">✗ Can't fix: damaged picture data inside the stream – glitches are copied across as-is.</p>
+          </section>
+          <section>
+            <h4>Re-encode <span className="muted small">— with error concealment</span></h4>
+            <p>Decodes the whole video and encodes it fresh, tolerating errors: damaged frames are patched over or dropped instead of stopping the job.
+              Slow (a full encode) and slightly lossy, but you usually end up with a smaller HEVC file too.</p>
+            <p className="good">✓ Fixes: decode errors from the Health check – corrupt frames, broken slices, glitching or smearing.</p>
+            <p className="warnc">✗ Can't fix: frames that are completely missing (they stay missing, just without errors), or files ffmpeg can't open at all.</p>
+          </section>
+        </div>
+        <h4>How the suggestion is chosen</h4>
+        <ul>
+          <li>Missing duration or index, cut-off end, or “can't open” → <b>remux</b></li>
+          <li>Decode errors that are only timestamp problems → <b>remux</b></li>
+          <li>Any other decode errors → <b>re-encode</b></li>
+          <li>A failed remux escalates to <b>re-encode</b>; if that also fails the file is marked <b>Not repairable here</b></li>
+          <li>MP4s with a missing index (“moov atom”) are always not repairable – rebuilding one needs an intact file from the same device or app</li>
+        </ul>
+        <p className="muted small">Tip: start with <b>Repair all repairable</b>. Both methods follow your “originals” setting – with <i>Move original to folder</i> you can
+          play the result and compare before getting rid of the original. <b>Ignore</b> hides a file from this list; <b>remove</b> recycles/moves it.</p>
+      </div>
+    </div>
   );
 }
 
