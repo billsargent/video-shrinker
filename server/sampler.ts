@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { TMP_DIR, Row } from './db.js';
-import { run, encodeArgs, vmaf, BIN } from './ff.js';
+import { run, encodeArgs, vmaf, refCut, BIN } from './ff.js';
 import type { Settings, Encoder } from './settings.js';
 
 interface Trial { enc: Encoder; q: number; ratio: number; vmaf: number; fail?: boolean }
@@ -12,16 +12,18 @@ export async function sample(r: Row, s: Settings, stage: (m: string) => void) {
   const starts = r.duration < 30 ? [0] : [0.15, 0.45, 0.75].map((x) => r.duration * x);
   const vshare = r.bitrate ? Math.min(1, r.vbitrate / r.bitrate) : 0.9;
 
+  const refs: string[] = [];
   async function trial(enc: Encoder, q: number): Promise<Trial> {
     let bytes = 0;
     const scores: number[] = [];
     for (const [i, ss] of starts.entries()) {
       stage(`sampling ${enc} q${q} (${i + 1}/${starts.length})`);
+      if (!refs[i]) { const ref = path.join(TMP_DIR, `s${r.id}_${i}_ref.mkv`); await refCut(r.path, ss, SEG, ref); refs[i] = ref; }
       const out = path.join(TMP_DIR, `s${r.id}_${i}.mkv`);
       const res = await run(BIN.ffmpeg, encodeArgs({ enc, q, src: r.path, out, container: 'mkv', ss, t: SEG, noAudio: true, width: r.width, height: r.height }));
       if (res.code) throw new Error('sample encode failed: ' + res.stderr.trim().slice(-200));
       bytes += fs.statSync(out).size;
-      scores.push(await vmaf(out, r.path, ss, SEG, r.width, r.height));
+      scores.push(await vmaf(out, refs[i], r.width, r.height));
       fs.rmSync(out, { force: true });
     }
     const mean = scores.reduce((a, b) => a + b, 0) / scores.length;
@@ -41,10 +43,15 @@ export async function sample(r: Row, s: Settings, stage: (m: string) => void) {
   }
 
   const saving = (t: Trial) => (1 - t.ratio) * vshare;
-  let best = await search(s.encoder);
-  if (s.tryX265 && s.encoder !== 'libx265' && (best.fail || saving(best) < s.minSaving + 0.1)) {
-    const alt = await search('libx265');
-    if (!alt.fail && (best.fail || alt.ratio < best.ratio)) best = alt;
+  let best: Trial;
+  try {
+    best = await search(s.encoder);
+    if (s.tryX265 && s.encoder !== 'libx265' && (best.fail || saving(best) < s.minSaving + 0.1)) {
+      const alt = await search('libx265');
+      if (!alt.fail && (best.fail || alt.ratio < best.ratio)) best = alt;
+    }
+  } finally {
+    for (const f of refs) if (f) fs.rmSync(f, { force: true });
   }
   if (best.fail) return { ok: false as const, reason: `VMAF ${best.vmaf.toFixed(1)} below target even at q${best.q}`, vmaf: best.vmaf };
   if (saving(best) < s.minSaving) return { ok: false as const, reason: `sample: only ${(saving(best) * 100).toFixed(0)}% saving at VMAF ${best.vmaf.toFixed(1)}`, vmaf: best.vmaf };

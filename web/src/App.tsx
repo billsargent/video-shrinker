@@ -76,6 +76,7 @@ function Dash({ st }: { st: any }) {
         <button className="danger" onClick={() => confirm('Cancel running jobs now? They go back to the queue.') && ctl('stop')}>⏹ Stop now</button>
         <button onClick={() => api('/scan', {})} disabled={st.scanning}>{st.scanning ? 'Scanning…' : '🔍 Scan folders'}</button>
         {a.failed > 0 && <button onClick={() => api('/retry-failed', {})}>Retry {a.failed} failed</button>}
+        {a.skipped > 0 && <button onClick={() => confirm(`Re-analyze ${a.skipped} skipped files with the current settings?`) && api('/requeue-skipped', {})}>Re-check {a.skipped} skipped</button>}
         {st.lowDisk && <span className="pill bad">Low disk space – encoding held</span>}
       </div>
       <div className="cards">

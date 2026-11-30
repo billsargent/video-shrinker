@@ -29,7 +29,9 @@ export function log(m: string) {
 
 async function cleanupTmp() {
   for (const f of fs.readdirSync(TMP_DIR)) fs.rmSync(path.join(TMP_DIR, f), { force: true });
-  for (const r of q.all('SELECT id,tmp_path FROM files WHERE tmp_path IS NOT NULL')) {
+  for (const r of q.all('SELECT id,path,tmp_path FROM files WHERE tmp_path IS NOT NULL')) {
+    const bak = r.path + '.vrbak';
+    if (!fs.existsSync(r.path) && fs.existsSync(bak)) { await fsp.rename(bak, r.path).catch(() => {}); log(`Restored original from backup: ${r.path}`); }
     await fsp.rm(r.tmp_path, { force: true }).catch(() => {});
     update(r.id, { tmp_path: null });
   }
@@ -37,6 +39,12 @@ async function cleanupTmp() {
 function resetRunning() {
   q.run("UPDATE files SET status='new' WHERE status='analyzing'");
   q.run("UPDATE files SET status='analyzed' WHERE status='encoding'");
+  q.run('UPDATE files SET hashed=0 WHERE hashed=2'); // fingerprinting interrupted
+}
+
+/** Re-run analysis for automatically skipped files (e.g. after changing settings or a scoring fix). */
+export function requeueSkipped() {
+  return q.run(`UPDATE files SET status='new', reason=NULL, vmaf=NULL WHERE status='skipped' AND encoded_by_us=0 AND COALESCE(reason,'')<>'skipped manually'`).changes;
 }
 
 export async function recover() { resetRunning(); await cleanupTmp(); }
@@ -155,9 +163,11 @@ async function finalize(orig: string, tmp: string, ext: string, s: Settings) {
   const same = target.toLowerCase() === orig.toLowerCase();
   if (!same) for (let i = 1; fs.existsSync(target); i++) target = path.join(dir, `${base} (${i})${ext}`);
   if (s.originals === 'replace') {
-    if (same) await fsp.unlink(orig);
-    await fsp.rename(tmp, target);
-    if (!same) await fsp.unlink(orig);
+    // Never delete the original before the new file is in place: park it as a backup first.
+    const bak = orig + '.vrbak';
+    await fsp.rename(orig, bak);
+    try { await fsp.rename(tmp, target); } catch (e) { await fsp.rename(bak, orig).catch(() => {}); throw e; }
+    await fsp.unlink(bak);
   } else {
     await dispose(orig, s.originals, s);
     await fsp.rename(tmp, target);

@@ -107,8 +107,14 @@ export async function frameHashes(file: string) {
   return Buffer.from(Uint32Array.from(out).buffer);
 }
 
-export async function vmaf(dist: string, src: string, ss: number, t: number, w: number, h: number) {
-  const r = await run(BIN.ffmpeg, ['-hide_banner', '-i', dist, '-ss', ss.toFixed(2), '-t', String(t), '-i', src, '-lavfi',
+/** Lossless cut of a segment, made with the exact same seek as the test encode so frames line up 1:1. */
+export async function refCut(src: string, ss: number, t: number, out: string) {
+  const r = await run(BIN.ffmpeg, ['-hide_banner', '-v', 'error', '-y', '-ss', ss.toFixed(2), '-i', src, '-t', String(t), '-map', '0:v:0', '-an', '-sn', '-c:v', 'ffv1', out]);
+  if (r.code) throw new Error('reference cut failed: ' + r.stderr.trim().slice(-200));
+}
+
+export async function vmaf(dist: string, ref: string, w: number, h: number) {
+  const r = await run(BIN.ffmpeg, ['-hide_banner', '-i', dist, '-i', ref, '-lavfi',
     `[0:v]scale=${w}:${h}:flags=bicubic,format=yuv420p,setpts=PTS-STARTPTS[d];[1:v]format=yuv420p,setpts=PTS-STARTPTS[r];[d][r]libvmaf=n_threads=8:n_subsample=2`,
     '-f', 'null', '-']);
   const m = r.stderr.match(/VMAF score:\s*([\d.]+)/);
