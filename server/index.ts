@@ -79,7 +79,7 @@ app.post('/api/retry-failed', async () => ({ changed: q.run(`UPDATE files SET st
 
 app.post('/api/reveal/:id', async (req) => {
   const r = q.get('SELECT path FROM files WHERE id=?', +(req.params as any).id);
-  if (r) spawn('explorer', [`/select,${r.path}`], { detached: true });
+  if (r) spawn('explorer', [`/select,"${path.normalize(r.path)}"`], { detached: true, windowsVerbatimArguments: true });
   return { ok: true };
 });
 
