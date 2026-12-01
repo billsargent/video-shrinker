@@ -316,6 +316,28 @@ function RepairHelp({ onClose }: { onClose: () => void }) {
 
 // ───────────────────────── Duplicates ─────────────────────────
 
+const dirOf = (p: string) => p.replace(/[\\/][^\\/]*$/, '');
+const shortDir = (d: string) => d.split(/[\\/]/).slice(-2).join('\\');
+/** Duplicate groups whose files sit in exactly two folders, bundled per folder pair (2+ matches = a duplicated series). */
+function folderPairs(groups: any[]) {
+  const m = new Map<string, { key: string; dirs: string[]; groups: any[] }>();
+  for (const g of groups) {
+    const dirs = [...new Set<string>(g.files.map((f: any) => dirOf(f.path)))].sort();
+    if (dirs.length !== 2) continue;
+    const key = dirs.join('|');
+    let p = m.get(key);
+    if (!p) m.set(key, (p = { key, dirs, groups: [] }));
+    p.groups.push(g);
+  }
+  return [...m.values()].filter((p) => p.groups.length >= 2).sort((a, b) => b.groups.length - a.groups.length);
+}
+function sideSummary(p: any, dir: string) {
+  const fs = p.groups.flatMap((g: any) => g.files.filter((f: any) => dirOf(f.path) === dir));
+  const count = new Map<string, number>();
+  for (const f of fs) { const k = `${f.width}×${f.height} ${f.codec}`; count.set(k, (count.get(k) || 0) + 1); }
+  return { n: fs.length, bytes: fs.reduce((a: number, f: any) => a + f.size, 0), common: [...count.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '—' };
+}
+
 function Dupes({ onPlay }: { onPlay: PlayFn }) {
   const [groups, setGroups] = useState<any[] | null>(null);
   const [ignoredPairs, setIgnoredPairs] = useState(0);
@@ -338,8 +360,25 @@ function Dupes({ onPlay }: { onPlay: PlayFn }) {
     if (r.errors.length) alert(r.errors.join('\n'));
     load();
   };
+  const [showAll, setShowAll] = useState(false);
   if (!groups) return <p className="muted">Loading…</p>;
   const waste = groups.reduce((a, g) => a + g.waste, 0);
+  const pairs = folderPairs(groups);
+  const inPair = new Set(pairs.flatMap((p) => p.groups.map((g: any) => g.grp)));
+  const shown = showAll ? groups : groups.filter((g) => !inPair.has(g.grp));
+  const keepDir = async (p: any, dir: string) => {
+    const other = p.dirs.find((d: string) => d !== dir);
+    const rm = p.groups.flatMap((g: any) => g.files.filter((f: any) => dirOf(f.path) !== dir));
+    if (!confirm(`Keep everything in:\n  ${dir}\n\nand remove its ${rm.length} duplicate(s) from:\n  ${other}\n(${fmtB(rm.reduce((a: number, f: any) => a + f.size, 0))}, using your "originals" setting)\n\nOnly files that have a match in the kept folder are removed – anything else in that folder stays.`)) return;
+    const r = await api('/dupes/remove', { ids: rm.map((f: any) => f.id) });
+    if (r.errors.length) alert(r.errors.join('\n'));
+    load();
+  };
+  const ignorePair = async (p: any) => {
+    if (!confirm(`Mark all ${p.groups.length} matches between these two folders as not duplicates?`)) return;
+    for (const g of p.groups) await api('/dupes/ignore', { grp: g.grp });
+    load();
+  };
   return (
     <>
       <div className="row">
@@ -349,8 +388,28 @@ function Dupes({ onPlay }: { onPlay: PlayFn }) {
         <button className="danger" onClick={() => auto('all')}>Auto-resolve all</button>
         {ignoredPairs > 0 && <button className="helpbtn" onClick={unignore} title="Bring back groups you marked as not duplicates">Restore ignored ({ignoredPairs} pair{ignoredPairs === 1 ? '' : 's'})</button>}
       </div>
+      {pairs.length > 0 && <>
+        <h2>By folder <span className="muted small">— series duplicated across two folders; keep one whole folder so neither ends up with gaps</span></h2>
+        {pairs.map((p) => (
+          <div className="dgroup fpair" key={p.key}>
+            <div className="row dhead"><span className="grow"><b>{p.groups.length}</b> matching files · reclaimable {fmtB(p.groups.reduce((a: number, g: any) => a + g.waste, 0))}</span>
+              <button title="None of these are duplicates" onClick={() => ignorePair(p)}>🚫 Not duplicates (all)</button></div>
+            <div className="fsides">
+              {p.dirs.map((d: string) => { const s = sideSummary(p, d); return (
+                <div className="fside" key={d}>
+                  <div className="name" title={d}>📁 {shortDir(d)}</div>
+                  <div className="small muted">{s.n} files · {fmtB(s.bytes)} · mostly {s.common}</div>
+                  <button className="primary" onClick={() => keepDir(p, d)}>Keep all in this folder</button>
+                </div>); })}
+            </div>
+          </div>
+        ))}
+        <div className="row"><label className="small"><input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} /> Also show the individual matches from these folders below</label></div>
+        <h2>Individual groups</h2>
+      </>}
       {!groups.length && <p className="muted">No duplicates found yet. Run the <b>Fingerprint</b> step on the dashboard.</p>}
-      {groups.slice(0, 200).map((g, i) => (
+      {groups.length > 0 && !shown.length && <p className="muted">All duplicates are covered by the folder view above.</p>}
+      {shown.slice(0, 200).map((g, i) => (
         <div className="dgroup" key={i}>
           <div className="row dhead"><span className="muted small grow">{g.files.length} files · reclaimable {fmtB(g.waste)}</span>
             <button title="Not duplicates – hide this group and never group these files together again" onClick={() => ignore(g)}>🚫 Not duplicates</button></div>
