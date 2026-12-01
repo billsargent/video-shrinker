@@ -36,7 +36,9 @@ export async function checkTools() {
 
 export function run(cmd: string, args: string[], opts: { onStdout?: (b: Buffer) => void; env?: NodeJS.ProcessEnv; cwd?: string } = {}) {
   return new Promise<{ code: number; stdout: Buffer; stderr: string }>((resolve, reject) => {
-    const p = spawn(cmd, args, { windowsHide: true, env: opts.env, cwd: opts.cwd });
+    // detached: own process group, so a Ctrl+C in the server's terminal doesn't kill ffmpeg behind the app's back –
+    // the shutdown routine decides whether to wait or cancel. killAll() still stops them, and so does process exit.
+    const p = spawn(cmd, args, { windowsHide: true, env: opts.env, cwd: opts.cwd, detached: true });
     running.add(p);
     const out: Buffer[] = [];
     let err = '';
@@ -47,6 +49,8 @@ export function run(cmd: string, args: string[], opts: { onStdout?: (b: Buffer) 
   });
 }
 export const killAll = () => { for (const p of running) p.kill('SIGKILL'); };
+// Detached children would outlive a crashed server; make sure they die with it.
+process.on('exit', killAll);
 
 /** Parses `-progress pipe:1` output into a percentage + speed. */
 export function progressParser(duration: number, cb: (pct: number, speed: string) => void) {

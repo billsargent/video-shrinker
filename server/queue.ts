@@ -15,9 +15,26 @@ export const PHASES: Phase[] = ['analyze', 'hash', 'check', 'encode', 'repair'];
 export interface Job { id: number; kind: Phase; name: string; stage: string; pct: number; speed: string; started: number }
 export const state = {
   run: { analyze: false, hash: false, check: false, encode: false, repair: false } as Record<Phase, boolean>,
-  scanning: 0, scanFound: 0, lowDisk: false, gen: 0, encRate: 0, dupesDirty: false, buildingDupes: false, stopping: false,
+  scanning: 0, scanFound: 0, lowDisk: false, gen: 0, encRate: 0, dupesDirty: false, buildingDupes: false, stopping: false, shuttingDown: false,
+  dupeProgress: null as null | { stage: string; pct: number; started: number },
   jobs: new Map<number, Job>(), log: [] as string[],
 };
+
+/** Rebuild duplicate groups in the background with progress; returns false if a rebuild is already running. */
+export function startDupeRebuild(why: 'auto' | 'manual') {
+  if (state.buildingDupes) return false;
+  state.buildingDupes = true;
+  state.dupesDirty = false;
+  const t = Date.now();
+  state.dupeProgress = { stage: 'Starting', pct: 0, started: t };
+  if (why === 'manual') log('Rebuilding duplicate groups…');
+  new Promise((r) => setImmediate(r)) // return to the caller first; loading fingerprints takes a moment
+    .then(() => buildDupes((stage, pct) => { state.dupeProgress = { stage, pct, started: t }; }))
+    .then((n) => log(`Duplicate scan: ${n} groups (${((Date.now() - t) / 1000).toFixed(1)}s)`))
+    .catch((e) => log('Duplicate scan failed: ' + errMsg(e)))
+    .finally(() => { state.buildingDupes = false; state.dupeProgress = null; });
+  return true;
+}
 const busy = new Set<number>();
 let aActive = 0, eActive = 0;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -103,6 +120,7 @@ const busyList = () => [...busy].join(',') || '-1';
 const READY = `status IN ('analyzed','done','skipped')`;
 
 export function tick() {
+  if (state.shuttingDown) return; // don't start anything new while exiting
   const s = getSettings();
   if (!inSchedule(s)) {
     if (s.scheduleHardStop && state.jobs.size && !state.stopping) { state.stopping = true; stopNow(true).finally(() => (state.stopping = false)); }
@@ -116,13 +134,7 @@ export function tick() {
     if (state.run.check && (r = q.get(`SELECT * FROM files WHERE checked=0 AND ${READY} AND id NOT IN (${busyList()}) LIMIT 1`))) { update(r.id, { checked: 2 }); start('check', r, checkJob); continue; }
     break;
   }
-  if (aActive === 0 && state.dupesDirty && !state.buildingDupes) {
-    state.buildingDupes = true;
-    state.dupesDirty = false;
-    const t = Date.now();
-    buildDupes().then((n) => log(`Duplicate scan: ${n} groups (${((Date.now() - t) / 1000).toFixed(1)}s)`))
-      .catch((e) => log('Duplicate scan failed: ' + errMsg(e))).finally(() => (state.buildingDupes = false));
-  }
+  if (aActive === 0 && state.dupesDirty && !state.buildingDupes) startDupeRebuild('auto');
   // Heavy workers (encode / repair).
   while (eActive < s.encodeConcurrency) {
     const dec = state.run.encode ? `('encode','sample','audio','repair')` : state.run.repair ? `('repair')` : null;
@@ -473,7 +485,7 @@ export function snapshot() {
   const s = getSettings();
   const sum = summary();
   return {
-    run: state.run, scanning: state.scanning > 0, scanFound: state.scanFound, lowDisk: state.lowDisk, inSchedule: inSchedule(s), buildingDupes: state.buildingDupes,
+    run: state.run, scanning: state.scanning > 0, scanFound: state.scanFound, lowDisk: state.lowDisk, inSchedule: inSchedule(s), buildingDupes: state.buildingDupes, dupeProgress: state.dupeProgress,
     jobs: [...state.jobs.values()], log: state.log.slice(-80), sum, encRate: state.encRate, dupesOn: s.dupes, folders: s.folders.length,
     eta: state.encRate && sum.queuedDur ? sum.queuedDur / (state.encRate * s.encodeConcurrency) : null,
   };

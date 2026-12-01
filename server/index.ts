@@ -4,10 +4,10 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { q, tx, THUMB_DIR } from './db.js';
+import { db, q, tx, THUMB_DIR } from './db.js';
 import { getSettings, saveSettings, scratchDir } from './settings.js';
-import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase } from './queue.js';
-import { buildDupes, autoPlan } from './dupes.js';
+import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase, startDupeRebuild } from './queue.js';
+import { autoPlan } from './dupes.js';
 import { dispose } from './dispose.js';
 import { calibration } from './scorer.js';
 import { modelReady, MODEL_PATH, MODEL_URL } from './tracks.js';
@@ -173,11 +173,12 @@ app.post('/api/dupes/ignore', async (req) => {
 });
 app.post('/api/dupes/unignore', async () => {
   const n = q.run('DELETE FROM dupe_ignore').changes;
-  const groups = await buildDupes();
+  startDupeRebuild('manual');
   log(`Restored ${n} ignored duplicate pairs`);
-  return { restored: n, groups };
+  return { restored: n };
 });
-app.post('/api/dupes/rebuild', async () => ({ groups: await buildDupes() }));
+// Runs in the background; progress is reported through /api/events (dupeProgress).
+app.post('/api/dupes/rebuild', async () => ({ started: startDupeRebuild('manual'), running: state.buildingDupes }));
 
 async function removeFiles(ids: number[]) {
   const s = getSettings();
@@ -274,4 +275,31 @@ const webDir = path.resolve(import.meta.dirname, '../dist/web'); // independent 
 if (fs.existsSync(webDir)) await app.register(fstatic, { root: webDir });
 
 await app.listen({ port: PORT, host: '127.0.0.1' });
-console.log(`Video Shrinker server on http://localhost:${PORT}`);
+console.log(`Video Shrinker server on http://localhost:${PORT}  (Ctrl+C to stop)`);
+
+// ---- graceful shutdown ----
+// Ctrl+C with nothing running exits at once. With jobs running, the first Ctrl+C only warns; a second one within
+// 10 s cancels them (temp files removed, jobs re-queued for next start) and exits. Closing the window always cleans up.
+let exiting = false, armed = false, disarm: NodeJS.Timeout | undefined;
+async function shutdown(why: string) {
+  if (exiting) return;
+  exiting = true;
+  state.shuttingDown = true;
+  if (state.jobs.size) { console.log(`Cancelling ${state.jobs.size} running job(s)…`); await stopNow(); }
+  log(`${why}: server stopped`);
+  await app.close().catch(() => {});
+  try { db.close(); } catch {}
+  console.log('Goodbye.');
+  process.exit(0);
+}
+process.on('SIGINT', () => {
+  const jobs = [...state.jobs.values()];
+  if (!jobs.length || armed) return void shutdown('Ctrl+C');
+  armed = true;
+  console.log(`\n${jobs.length} job(s) still running:\n${jobs.map((j) => `  • ${j.kind}: ${j.name} (${Math.round(j.pct)}%)`).join('\n')}\n` +
+    `Press Ctrl+C again within 10 seconds to cancel them and exit – they'll be re-queued and start over next time.\n` +
+    `To let them finish instead, use "Pause all" in the app and press Ctrl+C once they're done.`);
+  clearTimeout(disarm);
+  disarm = setTimeout(() => { armed = false; console.log('Shutdown not confirmed – still running.'); }, 10_000);
+});
+for (const sig of ['SIGTERM', 'SIGHUP', 'SIGBREAK'] as const) process.on(sig, () => void shutdown(sig)); // window closed / killed

@@ -108,3 +108,4 @@ button.chipbtn { padding:2px 10px; border-radius:99px; font-size:12px; }
 .fpair .fsides { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:8px; }
 .fside { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; display:flex; flex-direction:column; gap:6px; align-items:flex-start; }
 .fside .name { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.job.rebuild { margin-bottom:12px; display:flex; flex-direction:column; gap:6px; border-color:var(--accent); }
