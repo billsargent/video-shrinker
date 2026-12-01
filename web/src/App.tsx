@@ -360,7 +360,7 @@ function Dupes({ onPlay }: { onPlay: PlayFn }) {
                 <div className="thumbwrap" onClick={() => onPlay(f)}><img loading="lazy" src={`/api/thumb/${f.id}`} alt="" /><span className="overplay">▶</span></div>
                 <div className="name" title={f.path}>{base(f.path)}</div>
                 <div className="small muted">{f.width}×{f.height} · {f.codec} · {fmtD(f.duration)} · {fmtB(f.size)}</div>
-                <div className="small">{f.kind === 'exact' ? 'exact copy' : `${pct(f.sim)} match`}</div>
+                <div className="small">{f.kind === 'exact' ? 'exact copy' : f.kind === 'clip' ? `clip – ${pct(f.sim)} found inside the other` : `${pct(f.sim)} match`}</div>
                 <div className="row"><button className="primary" onClick={() => keep(g, f.id)}>Keep this</button><button onClick={() => api(`/reveal/${f.id}`, {})}>📂</button></div>
               </div>
             ))}

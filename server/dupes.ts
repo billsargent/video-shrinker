@@ -47,7 +47,13 @@ function bandKeys(a: Uint32Array) {
 
 export async function buildDupes() {
   const thr = getSettings().dupeThreshold;
-  const rows = q.all("SELECT id,size,qhash,hashes FROM files WHERE status NOT IN ('failed')");
+  const rows = q.all("SELECT id,size,qhash,hashes,duration,path FROM files WHERE status NOT IN ('failed')");
+  const dur = new Map<number, number>(rows.map((r) => [r.id, +r.duration || 0]));
+  // Short files named like openings/endings are shared material by definition – never fuzzy-match them
+  // (exact copies are still caught above via the file fingerprint).
+  const OPED = /(^|[^a-z])(nc)?(op|ed)\s?\d*([^a-z]|$)|opening|ending|creditless/i;
+  const isOpEd = (r: any) => (+r.duration || 0) <= 180 && OPED.test(String(r.path).split(/[\\/]/).pop() || '');
+  const clips: { short: number; long: number; s: number }[] = [];
   const parent = new Map<number, number>();
   const find = (x: number): number => { while (parent.get(x) !== x) { const p = parent.get(x)!; parent.set(x, parent.get(p)!); x = p; } return x; };
   const uni = (a: number, b: number) => { a = find(a); b = find(b); if (a !== b) parent.set(a, b); };
@@ -68,7 +74,7 @@ export async function buildDupes() {
   // Perceptual: LSH on 16-bit bands of each frame hash to find candidates, then score containment.
   const H = new Map<number, Uint32Array>();
   for (const r of rows) {
-    if (!r.hashes) continue;
+    if (!r.hashes || isOpEd(r)) continue;
     const b = r.hashes as Uint8Array;
     const a = new Uint32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
     const f: number[] = [];
@@ -97,9 +103,29 @@ export async function buildDupes() {
       const key = id < o ? `${id}-${o}` : `${o}-${id}`;
       if (done.has(key) || ignored.has(key)) continue;
       done.add(key);
-      const s = Math.max(contain(a, b), contain(b, a));
-      if (s >= thr) { uni(id, o); mark(id, s, 'similar'); mark(o, s, 'similar'); }
+      const da = dur.get(id) || 0, db = dur.get(o) || 0;
+      const sameLength = da && db && Math.min(da, db) / Math.max(da, db) >= 0.85;
+      if (sameLength) {
+        // Re-encode / copy: must match in BOTH directions. Episodes that merely share an opening + ending
+        // (~3 of 24 minutes) score low here, so a series can no longer collapse into one group.
+        const s = Math.min(contain(a, b), contain(b, a));
+        if (s >= thr) { uni(id, o); mark(id, s, 'similar'); mark(o, s, 'similar'); }
+      } else {
+        // Clip cut from a longer video: decided after the loop, once we know how common the clip is.
+        const [short, long, sa, sb] = da <= db ? [id, o, a, b] : [o, id, b, a];
+        const s = contain(sa, sb);
+        if (s >= thr) clips.push({ short, long, s });
+      }
     }
+  }
+
+  // A short video found inside 2+ different longer videos is shared material (opening, ending, studio intro),
+  // not a duplicate – e.g. an NCOP file is "contained" in every episode of its season. Skip those entirely.
+  const hosts = new Map<number, Set<number>>();
+  for (const c of clips) { let h = hosts.get(c.short); if (!h) hosts.set(c.short, (h = new Set())); h.add(c.long); }
+  for (const c of clips) {
+    if (hosts.get(c.short)!.size >= 2) continue;
+    uni(c.short, c.long); mark(c.short, c.s, 'clip'); mark(c.long, c.s, 'clip');
   }
 
   const groups = new Map<number, number[]>();
