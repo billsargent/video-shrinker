@@ -234,6 +234,8 @@ app.get('/api/thumb/:id', async (req, reply) => {
   const r = fileRow(id);
   if (!r) return reply.code(404).send();
   const out = path.join(THUMB_DIR, `${id}_${r.size}.jpg`);
+  if (!fs.existsSync(out)) // replacing: drop this file's older thumbnails (from before it was encoded)
+    for (const f of fs.readdirSync(THUMB_DIR)) if (f.startsWith(`${id}_`)) fs.rmSync(path.join(THUMB_DIR, f), { force: true });
   if (!fs.existsSync(out)) { try { await thumb(r.path, (r.duration || 10) * 0.3, out); } catch { return reply.code(404).send(); } }
   return reply.type('image/jpeg').header('cache-control', 'max-age=3600').send(fs.createReadStream(out));
 });

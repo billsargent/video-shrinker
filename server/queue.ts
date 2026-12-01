@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { db, q, update, tx, TMP_DIR, Row } from './db.js';
+import { db, q, update, tx, TMP_DIR, THUMB_DIR, DATA_DIR, Row } from './db.js';
 import { getSettings, audioTarget, scratchDir, Settings } from './settings.js';
 import { probe, quickHash, frameHashes, run, killAll, encodeArgs, remuxArgs, tailCheck, deepCheck, progressParser, audioNeedsReencode, BIN, EncOpts } from './ff.js';
 import { score } from './scorer.js';
@@ -32,7 +32,12 @@ export function log(m: string) {
 }
 
 async function cleanupTmp() {
-  for (const d of new Set([TMP_DIR, scratchDir()])) for (const f of fs.readdirSync(d)) fs.rmSync(path.join(d, f), { force: true });
+  // Temp encodes/test clips, plus transcripts from language checks that were killed while Windows still held the file.
+  const whisperDir = path.join(DATA_DIR, 'whisper');
+  for (const d of new Set([TMP_DIR, scratchDir(), whisperDir])) {
+    if (!fs.existsSync(d)) continue;
+    for (const f of fs.readdirSync(d)) try { fs.rmSync(path.join(d, f), { force: true }); } catch { /* still locked – next cleanup */ }
+  }
   for (const r of q.all('SELECT id,path,tmp_path FROM files WHERE tmp_path IS NOT NULL')) {
     const bak = r.path + '.vrbak';
     if (!fs.existsSync(r.path) && fs.existsSync(bak)) { await fsp.rename(bak, r.path).catch(() => {}); log(`Restored original from backup: ${r.path}`); }
@@ -55,7 +60,15 @@ function resetRunning() {
   q.run('UPDATE files SET checked=0 WHERE checked=2');
 }
 
-export async function recover() { resetRunning(); await cleanupTmp(); }
+export async function recover() { resetRunning(); await cleanupTmp(); pruneThumbs(); }
+
+/** Drop cached thumbnails whose file is gone or has changed (an encode changes the size, which is part of the key). */
+function pruneThumbs() {
+  const keep = new Set(q.all('SELECT id, size FROM files').map((r) => `${r.id}_${r.size}.jpg`));
+  let n = 0;
+  for (const f of fs.readdirSync(THUMB_DIR)) if (!keep.has(f)) { fs.rmSync(path.join(THUMB_DIR, f), { force: true }); n++; }
+  if (n) log(`Removed ${n} outdated thumbnail(s)`);
+}
 
 export async function stopNow(keepPhases = false) {
   if (!keepPhases) for (const p of PHASES) state.run[p] = false;
