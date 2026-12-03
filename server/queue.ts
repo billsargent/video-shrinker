@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import type { ChildProcess } from 'node:child_process';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { db, q, update, tx, TMP_DIR, THUMB_DIR, DATA_DIR, Row } from './db.js';
@@ -196,7 +197,7 @@ async function analyze(r: Row, alive: () => boolean, job: Job) {
     const ap = await planAudio(r.path, p.duration, streams, s, s.container, (m) => (job.stage = m));
     const sc = score(p, st.size, s, !!r.encoded_by_us, ap);
     if (!alive()) return;
-    update(r.id, { ...base, audio_plan: JSON.stringify(ap.plan), bpp: sc.bpp, pred_saving: sc.pred, priority: sc.priority, decision: sc.decision, reason: sc.reason, error: null,
+    update(r.id, { ...base, audio_plan: JSON.stringify(ap.plan), out_width: null, out_height: null, bpp: sc.bpp, pred_saving: sc.pred, priority: sc.priority, decision: sc.decision, reason: sc.reason, error: null,
       health: r.health === 'repaired' ? 'repaired' : null, fix: null, health_issue: r.health === 'repaired' ? r.health_issue : null, status: sc.decision === 'skip' ? 'skipped' : 'analyzed' });
   } catch (e) {
     if (alive()) update(r.id, { status: 'failed', decision: 'skip', error: errMsg(e) });
@@ -239,11 +240,15 @@ async function getTracks(r: Row, s: Settings, job: Job): Promise<{ st: Streams; 
   return { st, plan: ap.plan };
 }
 
+/** Thrown when an encode has already outgrown the largest size worth keeping. */
+class TooBig extends Error {}
+const pctOf = (x: number) => `${(Math.abs(x) * 100).toFixed(1)}%`;
+
 /**
  * Run an ffmpeg job with progress. Retries step down gently: software decode, then without attachments,
  * then without subtitles – whatever had to be dropped comes back as notes so it's visible on the file.
  */
-async function encodeWithRetries(r: Row, o: EncOpts, job: Job, alive: () => boolean, label: string, tracks: { st: Streams; plan: APlan[] }): Promise<string[]> {
+async function encodeWithRetries(r: Row, o: EncOpts, job: Job, alive: () => boolean, label: string, tracks: { st: Streams; plan: APlan[] }, maxBytes = Infinity): Promise<string[]> {
   const s = getSettings();
   const all = [{ hwdec: !!o.hwdec, subs: true, attach: true }, { hwdec: false, subs: true, attach: true }, { hwdec: false, subs: true, attach: false }, { hwdec: false, subs: false, attach: false }];
   const tries = all.filter((t, i) => all.findIndex((x) => x.hwdec === t.hwdec && x.subs === t.subs && x.attach === t.attach) === i)
@@ -253,9 +258,17 @@ async function encodeWithRetries(r: Row, o: EncOpts, job: Job, alive: () => bool
     job.stage = label + (i ? ` (retry ${i}: ${[t.hwdec ? '' : 'sw decode', t.attach ? '' : 'no fonts', t.subs ? '' : 'no subs'].filter(Boolean).join(', ')})` : '');
     job.pct = 0;
     const ta = trackArgs(tracks.st, tracks.plan, o.container, s, t);
-    const res = await run(BIN.ffmpeg, encodeArgs({ ...o, hwdec: t.hwdec, trackArgs: ta.args, progress: true }), { onStdout: progressParser(r.duration, (pct, sp) => { job.pct = pct; job.speed = sp; }) });
-    if (res.code === 0) return ta.notes;
+    let proc: ChildProcess | undefined, tooBig = false;
+    const res = await run(BIN.ffmpeg, encodeArgs({ ...o, hwdec: t.hwdec, trackArgs: ta.args, progress: true }), {
+      onSpawn: (p) => { proc = p; },
+      onStdout: progressParser(r.duration, (pct, sp, bytes) => {
+        job.pct = pct; job.speed = sp;
+        if (bytes > maxBytes && !tooBig) { tooBig = true; proc?.kill('SIGKILL'); } // output only grows: no point finishing
+      }),
+    });
     if (!alive()) return [];
+    if (tooBig) throw new TooBig(`stopped at ${Math.round(job.pct)}%: new file already too big to be worth keeping, original kept`);
+    if (res.code === 0) return ta.notes;
     err = res.stderr.trim().split('\n').slice(-3).join(' ');
   }
   throw new Error(err || 'ffmpeg failed');
@@ -331,6 +344,7 @@ async function encodeJob(r: Row, alive: () => boolean, job: Job) {
   const s = getSettings();
   try {
     const audioOnly = r.decision === 'audio';
+    const minSave = audioOnly ? 0.03 : s.minSaving;
     let enc = s.encoder, qv = s.quality[enc], vm: number | null = null;
     if (r.decision === 'sample' && s.useSampling) {
       job.kind = 'encode';
@@ -345,7 +359,7 @@ async function encodeJob(r: Row, alive: () => boolean, job: Job) {
     const o = { ...baseOpts(r, s, tmp), enc, q: qv, videoCopy: audioOnly };
     const tracks = await getTracks(r, s, job);
     if (audioOnly && !tracks.plan.some((p) => !p.keep || p.reencode)) throw new Error('no audio changes left to make');
-    const notes = await encodeWithRetries(r, o, job, alive, audioOnly ? 'audio only (video copied)' : `encoding ${enc} q${qv}`, tracks);
+    const notes = await encodeWithRetries(r, o, job, alive, audioOnly ? 'audio only (video copied)' : `encoding ${enc} q${qv}`, tracks, r.size * (1 - minSave));
     if (!alive()) return;
 
     job.stage = 'verifying'; job.pct = 100;
@@ -353,23 +367,32 @@ async function encodeJob(r: Row, alive: () => boolean, job: Job) {
     const p2 = await probe(tmp);
     if (Math.abs(p2.duration - r.duration) > Math.max(2, r.duration * 0.01)) throw new Error(`duration mismatch: ${p2.duration.toFixed(1)}s vs ${r.duration.toFixed(1)}s`);
     const saving = 1 - newSize / r.size;
-    const minSave = audioOnly ? 0.03 : s.minSaving;
     if (saving < minSave) {
       await fsp.rm(tmp, { force: true });
-      update(r.id, { status: 'skipped', tmp_path: null, new_size: newSize, reason: `only ${(saving * 100).toFixed(1)}% smaller after encode` });
-      log(`Skip ${job.name}: only ${(saving * 100).toFixed(1)}% smaller`);
+      const why = saving < 0 ? `would be ${pctOf(saving)} larger, original kept` : `only ${pctOf(saving)} smaller, original kept`;
+      update(r.id, { status: 'skipped', tmp_path: null, new_size: newSize, reason: why });
+      log(`Skip ${job.name}: ${why}`);
       return;
     }
     job.stage = 'finalizing';
     const { target, mtime, origPath } = await finalize(r.id, r.path, tmp, ext, s);
     const qh = await quickHash(target, newSize).catch(() => null);
     commitDone(r, target, mtime, origPath, newSize, {
-      quality: audioOnly ? null : qv, encoder: audioOnly ? 'copy' : enc, vmaf: vm, codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate,
+      quality: audioOnly ? null : qv, encoder: audioOnly ? 'copy' : enc, vmaf: vm, codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate, out_width: p2.width, out_height: p2.height,
       abitrate: p2.abitrate, acodec: p2.acodec, audio_lossless: p2.audio_lossless, qhash: qh, reason: audioOnly ? 'audio-only job' : r.reason, track_notes: notes.join(' · ') || null,
     });
     if (!audioOnly) { const sp = r.duration / ((Date.now() - job.started) / 1000); state.encRate = state.encRate ? state.encRate * 0.8 + sp * 0.2 : sp; }
     log(`Done ${job.name}: ${fmtB(r.size)} → ${fmtB(newSize)} (−${(saving * 100).toFixed(0)}%)${audioOnly ? ' [audio]' : ''}`);
-  } catch (e) { await failJob(r, job, e, alive); }
+  } catch (e) {
+    if (e instanceof TooBig && alive()) {
+      const t = q.get('SELECT tmp_path FROM files WHERE id=?', r.id)?.tmp_path;
+      if (t) await fsp.rm(t, { force: true }).catch(() => {});
+      update(r.id, { status: 'skipped', tmp_path: null, reason: e.message });
+      log(`Skip ${job.name}: ${e.message}`);
+      return;
+    }
+    await failJob(r, job, e, alive);
+  }
 }
 
 async function repairJob(r: Row, alive: () => boolean, job: Job) {
@@ -408,7 +431,7 @@ async function repairJob(r: Row, alive: () => boolean, job: Job) {
       const newSize = (await fsp.stat(tmp)).size;
       const { target, mtime, origPath } = await finalize(r.id, r.path, tmp, ext, s);
       commitDone(p, target, mtime, origPath, newSize, {
-        encoder: s.encoder, quality: s.quality[s.encoder], codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate, duration: p2.duration,
+        encoder: s.encoder, quality: s.quality[s.encoder], codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate, out_width: p2.width, out_height: p2.height, duration: p2.duration,
         reason: 'repaired by re-encode', track_notes: notes.join(' · ') || null, health: 'repaired', health_issue: `repaired by re-encode (was: ${prev})`, fix: null, checked: 0,
       });
       log(`Repaired ${job.name} by re-encode`);
@@ -424,6 +447,21 @@ export function queueRepair(ids: number[] | 'all', fix?: 'remux' | 'reencode') {
   const n = q.run(`UPDATE files SET status='analyzed', decision='repair', priority=1e18${fix ? `, fix='${fix}'` : ''} WHERE ${where}`).changes;
   if (n) { state.run.repair = true; log(`Queued ${n} file(s) for repair`); }
   return n;
+}
+
+/** Encodes finished before output size was recorded: read it from the files, one at a time, in the background. */
+export async function backfillOutputSize() {
+  const rows = q.all("SELECT id, path FROM files WHERE status='done' AND out_height IS NULL");
+  let n = 0;
+  for (const r of rows) {
+    if (state.shuttingDown) return;
+    try {
+      const p = await probe(r.path);
+      // Only if it's still the same finished file (it may have been re-queued or removed meanwhile).
+      n += Number(q.run("UPDATE files SET out_width=?, out_height=? WHERE id=? AND path=? AND status='done'", p.width, p.height, r.id, r.path).changes);
+    } catch { /* unreadable right now: retried next start */ }
+  }
+  if (rows.length) log(`Recorded output resolution of ${n} of ${rows.length} earlier encode(s)`);
 }
 
 export async function scan(folders: string[]) {

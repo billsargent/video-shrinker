@@ -19,6 +19,12 @@ const fmtD = (s?: number | null) => {
 const fmtT = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const pct = (x?: number | null) => (x == null ? '—' : `${(x * 100).toFixed(0)}%`);
 const base = (p: string) => p?.split(/[\\/]/).pop();
+/** Actual resolution; "source → output" when the encode changed it. */
+const resText = (r: any) => {
+  if (!r.width) return '';
+  const src = `${r.width}×${r.height}`, now = r.out_height ? `${r.out_width}×${r.out_height}` : src;
+  return now === src ? src : `${src} → ${now}`;
+};
 const n0 = (x: any) => +x || 0;
 
 type PlayFn = (f: any) => void;
@@ -123,7 +129,7 @@ function Dash({ st, onPlay }: { st: any; onPlay: PlayFn }) {
           {st.buildingDupes && <div className="small">Grouping duplicates… {Math.round(st.dupeProgress?.pct || 0)}%</div>}
         </Step>
         <Step n={4} title="Health check" desc="Optional: decode every frame to find hidden corruption (slow)" phase="check" on={st.run.check} done={n0(s.checked)} total={ready} />
-        <Step n={5} title="Encode" desc="Shrink queued files, biggest wins first" phase="encode" on={st.run.encode} done={encDone} total={encDone + encQueue}>
+        <Step n={5} title="Encode" desc="Shrink queued files, most space saved per minute of encoding first" phase="encode" on={st.run.encode} done={encDone} total={encDone + encQueue}>
           <div className="small"><b className="good">{fmtB(s.saved)}</b> saved · ~{fmtB(s.pred)} to go</div>
           <div className="muted small">ETA {fmtD(st.eta)}{st.encRate ? ` · ${st.encRate.toFixed(1)}× realtime` : ''}</div>
         </Step>
@@ -192,7 +198,7 @@ function Files({ onPlay }: { onPlay: PlayFn }) {
             <tr key={r.id}>
               <td><button className="play" title="Play / compare" onClick={() => onPlay(r)}>▶</button></td>
               <td title={r.path} className="name">{base(r.path)}</td>
-              <td className="small">{r.codec} {r.width ? `${r.width}×${r.height}` : ''} <span className="muted">{r.bpp ? r.bpp.toFixed(3) + ' bpp' : ''}</span></td>
+              <td className="small">{r.codec} {resText(r)} <span className="muted">{r.bpp ? r.bpp.toFixed(3) + ' bpp' : ''}</span></td>
               <td className="small"><AudioCell r={r} /></td>
               <td>{fmtD(r.duration)}</td>
               <td>{fmtB(r.size)}</td>
@@ -566,7 +572,7 @@ function Player({ f, onClose }: { f: any; onClose: () => void }) {
           <SeekBar duration={dur} cur={cur} onSeek={seek} />
         </>}
         {mode === 'frame' && <FrameCompare f={f} />}
-        <div className="muted small">{f.codec} {f.width}×{f.height} · {fmtD(dur)} · {fmtB(f.size)}{f.vmaf ? ` · VMAF ${f.vmaf.toFixed(1)}` : ''}</div>
+        <div className="muted small">{f.codec} {resText(f)} · {fmtD(dur)} · {fmtB(f.size)}{f.vmaf ? ` · VMAF ${f.vmaf.toFixed(1)}` : ''}</div>
       </div>
     </div>
   );

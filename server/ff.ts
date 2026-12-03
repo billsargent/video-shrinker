@@ -34,12 +34,13 @@ export async function checkTools() {
   return issues;
 }
 
-export function run(cmd: string, args: string[], opts: { onStdout?: (b: Buffer) => void; env?: NodeJS.ProcessEnv; cwd?: string } = {}) {
+export function run(cmd: string, args: string[], opts: { onStdout?: (b: Buffer) => void; env?: NodeJS.ProcessEnv; cwd?: string; onSpawn?: (p: ChildProcess) => void } = {}) {
   return new Promise<{ code: number; stdout: Buffer; stderr: string }>((resolve, reject) => {
     // detached: own process group, so a Ctrl+C in the server's terminal doesn't kill ffmpeg behind the app's back –
     // the shutdown routine decides whether to wait or cancel. killAll() still stops them, and so does process exit.
     const p = spawn(cmd, args, { windowsHide: true, env: opts.env, cwd: opts.cwd, detached: true });
     running.add(p);
+    opts.onSpawn?.(p);
     const out: Buffer[] = [];
     let err = '';
     p.stdout.on('data', (b: Buffer) => (opts.onStdout ? opts.onStdout(b) : out.push(b)));
@@ -53,8 +54,8 @@ export const killAll = () => { for (const p of running) p.kill('SIGKILL'); };
 process.on('exit', killAll);
 
 /** Parses `-progress pipe:1` output into a percentage + speed. */
-export function progressParser(duration: number, cb: (pct: number, speed: string) => void) {
-  let buf = '', pct = 0, speed = '';
+export function progressParser(duration: number, cb: (pct: number, speed: string, bytes: number) => void) {
+  let buf = '', pct = 0, speed = '', bytes = 0;
   return (b: Buffer) => {
     buf += b.toString();
     const lines = buf.split('\n');
@@ -63,7 +64,8 @@ export function progressParser(duration: number, cb: (pct: number, speed: string
       const [k, v] = l.split('=');
       if (k === 'out_time_us' && duration) pct = Math.min(100, (+v / 1e6 / duration) * 100) || pct;
       else if (k === 'speed') speed = (v || '').trim();
-      else if (k === 'progress') cb(pct, speed);
+      else if (k === 'total_size') bytes = +v || bytes; // "N/A" until something is written
+      else if (k === 'progress') cb(pct, speed, bytes);
     }
   };
 }

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { db, q, tx, THUMB_DIR } from './db.js';
 import { getSettings, saveSettings, scratchDir } from './settings.js';
-import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase, startDupeRebuild } from './queue.js';
+import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase, startDupeRebuild, backfillOutputSize } from './queue.js';
 import { autoPlan } from './dupes.js';
 import { dispose } from './dispose.js';
 import { calibration } from './scorer.js';
@@ -59,7 +59,7 @@ app.post('/api/scan', async () => {
 
 const SORTS = new Set(['priority', 'size', 'pred_saving', 'bpp', 'duration', 'path', 'updated', 'new_size', 'abitrate', 'done_at']);
 const FILE_COLS = `id,path,size,status,decision,reason,codec,src_codec,width,height,fps,duration,bitrate,bpp,pred_saving,priority,quality,vmaf,encoder,
-  orig_size,new_size,orig_path,error,health,health_issue,fix,acodec,abitrate,achannels,audio_lossless,done_at,audio_plan,track_notes`;
+  orig_size,new_size,orig_path,error,health,health_issue,fix,acodec,abitrate,achannels,audio_lossless,done_at,audio_plan,track_notes,out_width,out_height`;
 app.get('/api/files', async (req) => {
   const p = req.query as any;
   const where: string[] = [], args: any[] = [];
@@ -152,8 +152,8 @@ app.post('/api/settings', async (req) => {
 
 // ---- duplicates ----
 app.get('/api/dupes', async () => {
-  const rows = q.all(`SELECT d.grp,d.sim,d.kind,f.id,f.path,f.size,f.codec,f.width,f.height,f.duration,f.bitrate,f.status,f.orig_path
-    FROM dupes d JOIN files f ON f.id=d.file_id ORDER BY d.grp, f.width*f.height DESC, f.size DESC`);
+  const rows = q.all(`SELECT d.grp,d.sim,d.kind,f.id,f.path,f.size,f.codec,COALESCE(f.out_width,f.width) width,COALESCE(f.out_height,f.height) height,f.duration,f.bitrate,f.status,f.orig_path
+    FROM dupes d JOIN files f ON f.id=d.file_id ORDER BY d.grp, COALESCE(f.out_width,f.width)*COALESCE(f.out_height,f.height) DESC, f.size DESC`);
   const groups = new Map<number, any[]>();
   for (const r of rows) { let g = groups.get(r.grp); if (!g) groups.set(r.grp, (g = [])); g.push(r); }
   const list = [...groups.values()].filter((g) => g.length > 1)
@@ -224,7 +224,7 @@ app.get('/api/insights', async () => {
   const audio = q.get(`SELECT COUNT(*) n, SUM(abitrate*duration/8) bytes FROM files WHERE status<>'done' AND (audio_lossless=1 OR abitrate>320000)`);
   const calib = [...calibration().entries()].map(([codec, v]) => ({ codec, ...v }));
   const reasons = q.all(`SELECT CASE WHEN reason LIKE 'predicted saving only%' THEN 'predicted too small' WHEN reason LIKE 'VMAF%' THEN 'quality target not reachable'
-    WHEN reason LIKE 'test: only%' OR reason LIKE 'only %' THEN 'saving too small after test' WHEN reason LIKE 'smaller than%' THEN 'file too small'
+    WHEN reason LIKE 'test: only%' OR reason LIKE 'only %' OR reason LIKE 'would be %' OR reason LIKE 'stopped at %' THEN 'saving too small after test' WHEN reason LIKE 'smaller than%' THEN 'file too small'
     WHEN reason LIKE 'already encoded%' THEN 'already encoded' ELSE COALESCE(reason,'other') END r, COUNT(*) n FROM files WHERE status='skipped' GROUP BY 1 ORDER BY n DESC LIMIT 8`);
   return { history, codecs, folders, audio, calib, reasons };
 });
@@ -276,6 +276,8 @@ if (fs.existsSync(webDir)) await app.register(fstatic, { root: webDir });
 
 await app.listen({ port: PORT, host: '127.0.0.1' });
 console.log(`Video Shrinker server on http://localhost:${PORT}  (Ctrl+C to stop)`);
+
+if (!toolIssues.some((i) => i.includes('not found'))) backfillOutputSize().catch((e) => log('Output size backfill failed: ' + e.message));
 
 // ---- graceful shutdown ----
 // Ctrl+C with nothing running exits at once. With jobs running, the first Ctrl+C only warns; a second one within

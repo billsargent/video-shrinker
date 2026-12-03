@@ -151,7 +151,7 @@ export async function buildDupes(progress: (stage: string, pct: number) => void 
 
 /** Pick which file to keep in each group: highest resolution, then longest, then highest bitrate, then largest. */
 export function autoPlan(mode: 'exact' | 'all') {
-  const rows = q.all(`SELECT d.grp,d.kind,f.id,f.size,f.width,f.height,f.duration,f.bitrate,f.status FROM dupes d JOIN files f ON f.id=d.file_id`);
+  const rows = q.all(`SELECT d.grp,d.kind,f.id,f.size,COALESCE(f.out_width,f.width) width,COALESCE(f.out_height,f.height) height,f.duration,f.bitrate,f.status FROM dupes d JOIN files f ON f.id=d.file_id`);
   const groups = new Map<number, any[]>();
   for (const r of rows) { let g = groups.get(r.grp); if (!g) groups.set(r.grp, (g = [])); g.push(r); }
   const remove: number[] = [];

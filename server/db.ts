@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS dupe_ignore(a INTEGER, b INTEGER, PRIMARY KEY(a,b)); 
 const cols = new Set((db.prepare('PRAGMA table_info(files)').all() as any[]).map((c) => c.name));
 for (const [c, t] of [['health', 'TEXT'], ['health_issue', 'TEXT'], ['fix', 'TEXT'], ['checked', 'INTEGER DEFAULT 0'], ['orig_path', 'TEXT'],
   ['done_at', 'INTEGER'], ['src_codec', 'TEXT'], ['abitrate', 'INTEGER'], ['achannels', 'INTEGER'], ['audio_lossless', 'INTEGER'],
-  ['streams', 'TEXT'], ['audio_plan', 'TEXT'], ['track_notes', 'TEXT']])
+  ['streams', 'TEXT'], ['audio_plan', 'TEXT'], ['track_notes', 'TEXT'],
+  ['out_width', 'INTEGER'], ['out_height', 'INTEGER']]) // width/height stay those of the source (used for before/after compare)
   if (!cols.has(c)) db.exec(`ALTER TABLE files ADD COLUMN ${c} ${t}`);
 db.exec('CREATE INDEX IF NOT EXISTS ix_checked ON files(checked)');
 
