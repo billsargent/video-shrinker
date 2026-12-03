@@ -45,7 +45,11 @@ function bandKeys(a: Uint32Array) {
   return s;
 }
 
-export async function buildDupes() {
+export async function buildDupes(progress: (stage: string, pct: number) => void = () => {}) {
+  // Hand control back to the event loop every ~40 ms so the API and dashboard stay responsive during long rebuilds.
+  let last = Date.now();
+  const breathe = async () => { if (Date.now() - last > 40) { await new Promise((r) => setImmediate(r)); last = Date.now(); } };
+  progress('Loading fingerprints', 0);
   const thr = getSettings().dupeThreshold;
   const rows = q.all("SELECT id,size,qhash,hashes,duration,path FROM files WHERE status NOT IN ('failed')");
   const dur = new Map<number, number>(rows.map((r) => [r.id, +r.duration || 0]));
@@ -73,7 +77,9 @@ export async function buildDupes() {
 
   // Perceptual: LSH on 16-bit bands of each frame hash to find candidates, then score containment.
   const H = new Map<number, Uint32Array>();
+  let ri = 0;
   for (const r of rows) {
+    if ((++ri & 63) === 0) { progress('Loading fingerprints', (ri / rows.length) * 10); await breathe(); }
     if (!r.hashes || isOpEd(r)) continue;
     const b = r.hashes as Uint8Array;
     const a = new Uint32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
@@ -81,8 +87,10 @@ export async function buildDupes() {
     for (let i = 0; i < a.length; i += 2) if (a[i] || a[i + 1]) f.push(a[i], a[i + 1]);
     if (f.length >= MIN_FRAMES * 2) H.set(r.id, Uint32Array.from(f));
   }
+  progress('Indexing fingerprints', 10);
   const keys = new Map<number, Set<number>>(), idx = new Map<number, number[]>();
   for (const [id, a] of H) {
+    await breathe();
     const ks = bandKeys(a);
     keys.set(id, ks);
     for (const k of ks) { let l = idx.get(k); if (!l) idx.set(k, (l = [])); l.push(id); }
@@ -90,7 +98,8 @@ export async function buildDupes() {
   const done = new Set<string>();
   let k = 0;
   for (const [id, a] of H) {
-    if ((++k & 31) === 0) await new Promise((r) => setImmediate(r)); // keep the server responsive
+    progress('Comparing videos', 15 + (80 * k++) / Math.max(1, H.size));
+    await breathe();
     const cnt = new Map<number, number>();
     for (const k of keys.get(id)!) {
       const l = idx.get(k)!;
@@ -98,6 +107,7 @@ export async function buildDupes() {
       for (const o of l) if (o !== id) cnt.set(o, (cnt.get(o) ?? 0) + 1);
     }
     for (const [o, c] of cnt) {
+      await breathe(); // a single file can have many candidates; each comparison is the expensive part
       const b = H.get(o)!;
       if (c < Math.max(3, Math.min(a.length, b.length) / 2 * 0.15)) continue;
       const key = id < o ? `${id}-${o}` : `${o}-${id}`;
@@ -128,6 +138,7 @@ export async function buildDupes() {
     uni(c.short, c.long); mark(c.short, c.s, 'clip'); mark(c.long, c.s, 'clip');
   }
 
+  progress('Saving groups', 97);
   const groups = new Map<number, number[]>();
   for (const r of rows) { const g = find(r.id); let l = groups.get(g); if (!l) groups.set(g, (l = [])); l.push(r.id); }
   let n = 0;
@@ -140,7 +151,7 @@ export async function buildDupes() {
 
 /** Pick which file to keep in each group: highest resolution, then longest, then highest bitrate, then largest. */
 export function autoPlan(mode: 'exact' | 'all') {
-  const rows = q.all(`SELECT d.grp,d.kind,f.id,f.size,f.width,f.height,f.duration,f.bitrate,f.status FROM dupes d JOIN files f ON f.id=d.file_id`);
+  const rows = q.all(`SELECT d.grp,d.kind,f.id,f.size,COALESCE(f.out_width,f.width) width,COALESCE(f.out_height,f.height) height,f.duration,f.bitrate,f.status FROM dupes d JOIN files f ON f.id=d.file_id`);
   const groups = new Map<number, any[]>();
   for (const r of rows) { let g = groups.get(r.grp); if (!g) groups.set(r.grp, (g = [])); g.push(r); }
   const remove: number[] = [];

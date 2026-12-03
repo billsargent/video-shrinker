@@ -19,6 +19,12 @@ const fmtD = (s?: number | null) => {
 const fmtT = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const pct = (x?: number | null) => (x == null ? '—' : `${(x * 100).toFixed(0)}%`);
 const base = (p: string) => p?.split(/[\\/]/).pop();
+/** Actual resolution; "source → output" when the encode changed it. */
+const resText = (r: any) => {
+  if (!r.width) return '';
+  const src = `${r.width}×${r.height}`, now = r.out_height ? `${r.out_width}×${r.out_height}` : src;
+  return now === src ? src : `${src} → ${now}`;
+};
 const n0 = (x: any) => +x || 0;
 
 type PlayFn = (f: any) => void;
@@ -51,7 +57,7 @@ export default function App() {
         {tab === 'dash' && <Dash st={st} onPlay={setPlaying} />}
         {tab === 'files' && <Files onPlay={setPlaying} />}
         {tab === 'health' && <Health onPlay={setPlaying} />}
-        {tab === 'dupes' && <Dupes onPlay={setPlaying} />}
+        {tab === 'dupes' && <Dupes st={st} onPlay={setPlaying} />}
         {tab === 'insights' && <Insights />}
         {tab === 'settings' && <SettingsView />}
       </main>
@@ -120,10 +126,10 @@ function Dash({ st, onPlay }: { st: any; onPlay: PlayFn }) {
         </Step>
         <Step n={3} title="Fingerprint" desc="Keyframe hashes for duplicate detection" phase="hash" on={st.run.hash} done={n0(s.hashed)} total={ready} disabled={!st.dupesOn}>
           {!st.dupesOn && <div className="muted small">Disabled in settings</div>}
-          {st.buildingDupes && <div className="small">Grouping duplicates…</div>}
+          {st.buildingDupes && <div className="small">Grouping duplicates… {Math.round(st.dupeProgress?.pct || 0)}%</div>}
         </Step>
         <Step n={4} title="Health check" desc="Optional: decode every frame to find hidden corruption (slow)" phase="check" on={st.run.check} done={n0(s.checked)} total={ready} />
-        <Step n={5} title="Encode" desc="Shrink queued files, biggest wins first" phase="encode" on={st.run.encode} done={encDone} total={encDone + encQueue}>
+        <Step n={5} title="Encode" desc="Shrink queued files, most space saved per minute of encoding first" phase="encode" on={st.run.encode} done={encDone} total={encDone + encQueue}>
           <div className="small"><b className="good">{fmtB(s.saved)}</b> saved · ~{fmtB(s.pred)} to go</div>
           <div className="muted small">ETA {fmtD(st.eta)}{st.encRate ? ` · ${st.encRate.toFixed(1)}× realtime` : ''}</div>
         </Step>
@@ -192,7 +198,7 @@ function Files({ onPlay }: { onPlay: PlayFn }) {
             <tr key={r.id}>
               <td><button className="play" title="Play / compare" onClick={() => onPlay(r)}>▶</button></td>
               <td title={r.path} className="name">{base(r.path)}</td>
-              <td className="small">{r.codec} {r.width ? `${r.width}×${r.height}` : ''} <span className="muted">{r.bpp ? r.bpp.toFixed(3) + ' bpp' : ''}</span></td>
+              <td className="small">{r.codec} {resText(r)} <span className="muted">{r.bpp ? r.bpp.toFixed(3) + ' bpp' : ''}</span></td>
               <td className="small"><AudioCell r={r} /></td>
               <td>{fmtD(r.duration)}</td>
               <td>{fmtB(r.size)}</td>
@@ -338,7 +344,11 @@ function sideSummary(p: any, dir: string) {
   return { n: fs.length, bytes: fs.reduce((a: number, f: any) => a + f.size, 0), common: [...count.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '—' };
 }
 
-function Dupes({ onPlay }: { onPlay: PlayFn }) {
+function Dupes({ st, onPlay }: { st: any; onPlay: PlayFn }) {
+  const building = !!st?.buildingDupes, prog = st?.dupeProgress;
+  // Reload the list when a rebuild (manual or automatic) finishes.
+  const wasBuilding = useRef(building);
+  useEffect(() => { if (wasBuilding.current && !building) load(); wasBuilding.current = building; }, [building]);
   const [groups, setGroups] = useState<any[] | null>(null);
   const [ignoredPairs, setIgnoredPairs] = useState(0);
   const load = () => api('/dupes').then((d) => { setGroups(d.groups); setIgnoredPairs(d.ignoredPairs); });
@@ -383,11 +393,19 @@ function Dupes({ onPlay }: { onPlay: PlayFn }) {
     <>
       <div className="row">
         <span>{groups.length} groups · <b>{fmtB(waste)}</b> reclaimable</span>
-        <button onClick={async () => { await api('/dupes/rebuild', {}); load(); }}>Rebuild now</button>
+        <button disabled={building} onClick={() => api('/dupes/rebuild', {})}>{building ? 'Rebuilding…' : 'Rebuild now'}</button>
         <button onClick={() => auto('exact')}>Auto-resolve exact copies</button>
         <button className="danger" onClick={() => auto('all')}>Auto-resolve all</button>
         {ignoredPairs > 0 && <button className="helpbtn" onClick={unignore} title="Bring back groups you marked as not duplicates">Restore ignored ({ignoredPairs} pair{ignoredPairs === 1 ? '' : 's'})</button>}
       </div>
+      {building && (
+        <div className="job rebuild">
+          <div className="jobhead"><b>Rebuilding duplicate groups</b>
+            <span className="muted small">{prog?.stage || 'Starting'} · {Math.round(prog?.pct || 0)}% · {fmtD(prog ? (Date.now() - prog.started) / 1000 : 0)}</span></div>
+          <Progress v={prog?.pct || 0} max={100} />
+          <div className="muted small">Takes a few minutes on a large library. The list below refreshes when it's done; the rest of the app keeps working.</div>
+        </div>
+      )}
       {pairs.length > 0 && <>
         <h2>By folder <span className="muted small">— series duplicated across two folders; keep one whole folder so neither ends up with gaps</span></h2>
         {pairs.map((p) => (
@@ -554,7 +572,7 @@ function Player({ f, onClose }: { f: any; onClose: () => void }) {
           <SeekBar duration={dur} cur={cur} onSeek={seek} />
         </>}
         {mode === 'frame' && <FrameCompare f={f} />}
-        <div className="muted small">{f.codec} {f.width}×{f.height} · {fmtD(dur)} · {fmtB(f.size)}{f.vmaf ? ` · VMAF ${f.vmaf.toFixed(1)}` : ''}</div>
+        <div className="muted small">{f.codec} {resText(f)} · {fmtD(dur)} · {fmtB(f.size)}{f.vmaf ? ` · VMAF ${f.vmaf.toFixed(1)}` : ''}</div>
       </div>
     </div>
   );
