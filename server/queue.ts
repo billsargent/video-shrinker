@@ -4,7 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { db, q, update, tx, TMP_DIR, THUMB_DIR, DATA_DIR, Row } from './db.js';
 import { getSettings, audioTarget, scratchDir, Settings } from './settings.js';
-import { probe, quickHash, frameHashes, run, killAll, encodeArgs, remuxArgs, tailCheck, deepCheck, progressParser, audioNeedsReencode, BIN, EncOpts } from './ff.js';
+import { probe, quickHash, frameHashes, run, killAll, encodeArgs, remuxArgs, tailCheck, deepCheck, lengthProblem, progressParser, audioNeedsReencode, BIN, EncOpts } from './ff.js';
 import { score } from './scorer.js';
 import { sample } from './sampler.js';
 import { dispose } from './dispose.js';
@@ -365,7 +365,12 @@ async function encodeJob(r: Row, alive: () => boolean, job: Job) {
     job.stage = 'verifying'; job.pct = 100;
     const newSize = (await fsp.stat(tmp)).size;
     const p2 = await probe(tmp);
-    if (Math.abs(p2.duration - r.duration) > Math.max(2, r.duration * 0.01)) throw new Error(`duration mismatch: ${p2.duration.toFixed(1)}s vs ${r.duration.toFixed(1)}s`);
+    if (Math.abs(p2.duration - r.duration) > Math.max(2, r.duration * 0.01)) {
+      job.stage = 'verifying track lengths';
+      const problem = await lengthProblem(r.path, tmp, tracks.plan.filter((p) => p.keep).map((p) => p.aidx));
+      if (!alive()) return;
+      if (problem) throw new Error(`duration mismatch: ${p2.duration.toFixed(1)}s vs ${r.duration.toFixed(1)}s (${problem})`);
+    }
     const saving = 1 - newSize / r.size;
     if (saving < minSave) {
       await fsp.rm(tmp, { force: true });
@@ -378,7 +383,7 @@ async function encodeJob(r: Row, alive: () => boolean, job: Job) {
     const { target, mtime, origPath } = await finalize(r.id, r.path, tmp, ext, s);
     const qh = await quickHash(target, newSize).catch(() => null);
     commitDone(r, target, mtime, origPath, newSize, {
-      quality: audioOnly ? null : qv, encoder: audioOnly ? 'copy' : enc, vmaf: vm, codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate, out_width: p2.width, out_height: p2.height,
+      duration: p2.duration, quality: audioOnly ? null : qv, encoder: audioOnly ? 'copy' : enc, vmaf: vm, codec: p2.codec, bitrate: p2.bitrate, vbitrate: p2.vbitrate, out_width: p2.width, out_height: p2.height,
       abitrate: p2.abitrate, acodec: p2.acodec, audio_lossless: p2.audio_lossless, qhash: qh, reason: audioOnly ? 'audio-only job' : r.reason, track_notes: notes.join(' · ') || null,
     });
     if (!audioOnly) { const sp = r.duration / ((Date.now() - job.started) / 1000); state.encRate = state.encRate ? state.encRate * 0.8 + sp * 0.2 : sp; }

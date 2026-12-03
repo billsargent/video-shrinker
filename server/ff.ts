@@ -180,6 +180,47 @@ export async function tailCheck(file: string, dur: number) {
   return (await at(dur - 4)) || (await at(dur - 30)) || (await at(dur * 0.9));
 }
 
+/**
+ * Where the video and each audio track really end (seconds from the first packet), from a full packet scan.
+ * Reads the whole file but decodes nothing; seeking is not reliable enough on damaged or index-less files.
+ */
+export async function trackEnds(file: string) {
+  const { streams = [] } = JSON.parse((await run(BIN.ffprobe, ['-v', 'error', '-of', 'json', '-show_entries', 'stream=index,codec_type:stream_disposition=attached_pic', file])).stdout.toString() || '{}');
+  const video = streams.find((s: any) => s.codec_type === 'video' && !s.disposition?.attached_pic)?.index;
+  const audio: number[] = streams.filter((s: any) => s.codec_type === 'audio').map((s: any) => s.index);
+  const end = new Map<number, number>();
+  let buf = '', first = Infinity;
+  const line = (l: string) => {
+    const [i, pts, dts, dur] = l.trim().split(',');
+    const t = Number.isFinite(parseFloat(pts)) ? parseFloat(pts) : parseFloat(dts);
+    const ix = +i;
+    if (!Number.isFinite(t) || (ix !== video && !audio.includes(ix))) return;
+    first = Math.min(first, t);
+    end.set(ix, Math.max(end.get(ix) ?? -Infinity, t + (parseFloat(dur) || 0)));
+  };
+  const r = await run(BIN.ffprobe, ['-v', 'error', '-show_entries', 'packet=stream_index,pts_time,dts_time,duration_time', '-of', 'csv=p=0', file], {
+    onStdout: (b) => { buf += b.toString(); const ls = buf.split('\n'); buf = ls.pop()!; ls.forEach(line); },
+  });
+  if (buf) line(buf);
+  const at = (ix: number | undefined) => (r.code === 0 && ix != null && end.has(ix) ? end.get(ix)! - first : null);
+  return { video: at(video), audio: audio.map(at) };
+}
+
+/**
+ * Is an encode complete, ignoring tracks that were dropped on purpose? The container length is that of its longest
+ * track, so dropping a dub that outlasts the video legitimately shortens the file. Returns null when complete.
+ */
+export async function lengthProblem(src: string, dst: string, keptAudio: number[]) {
+  const a = await trackEnds(src), b = await trackEnds(dst);
+  const pairs: [string, number | null | undefined, number | null | undefined][] = [['video', a.video, b.video],
+    ...keptAudio.map((ai, k) => [`audio track ${k + 1}`, a.audio[ai], b.audio[k]] as [string, number | null | undefined, number | null | undefined])];
+  for (const [name, x, y] of pairs) {
+    if (x == null || y == null) return `could not measure ${name}`; // never guess: keep the original
+    if (Math.abs(x - y) > Math.max(2, x * 0.01)) return `${name} is ${y.toFixed(1)}s, source ${x.toFixed(1)}s`;
+  }
+  return null;
+}
+
 /** Full decode of the file, collecting decoder/demuxer errors. */
 export async function deepCheck(file: string, onStdout?: (b: Buffer) => void) {
   const r = await run(BIN.ffmpeg, ['-v', 'error', '-threads', '2', '-i', file, '-map', '0:v:0', '-map', '0:a?', '-f', 'null', '-', '-progress', 'pipe:1', '-nostats'], { onStdout });
