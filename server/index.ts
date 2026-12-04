@@ -11,7 +11,7 @@ import { autoPlan } from './dupes.js';
 import { dispose } from './dispose.js';
 import { calibration } from './scorer.js';
 import { modelReady, MODEL_PATH, MODEL_URL } from './tracks.js';
-import { thumb, checkTools, applyBin, pickPath, frameAt, streamArgs, BIN } from './ff.js';
+import { thumb, checkTools, applyBin, pickPath, frameAt, streamArgs, probe, BIN } from './ff.js';
 
 const PORT = +(process.env.PORT || 5174);
 const app = Fastify();
@@ -93,6 +93,27 @@ app.post('/api/repair', async (req) => {
 });
 app.post('/api/requeue-skipped', async () => ({ changed: requeueSkipped() }));
 app.post('/api/retry-failed', async () => ({ changed: q.run(`UPDATE files SET status='new', error=NULL WHERE status='failed'`).changes }));
+
+// Track list (audio / subtitles / attachments) of the current file and, when kept, its original.
+app.get('/api/tracks/:id', async (req, reply) => {
+  const r = fileRow(idOf(req));
+  if (!r) return reply.code(404).send('not found');
+  const read = async (p?: string | null) => {
+    if (!p || !fs.existsSync(p)) return null;
+    try { const x = await probe(p); return { ...JSON.parse(x.streams), video: `${x.codec} ${x.width}×${x.height}`, size: fs.statSync(p).size }; }
+    catch (e: any) { return { error: e.message }; }
+  };
+  return { cur: await read(r.path), orig: await read(r.orig_path), notes: r.track_notes };
+});
+
+// Open the file in the default Windows video player (which handles every subtitle format).
+app.post('/api/open/:id', async (req, reply) => {
+  const r = fileRow(idOf(req));
+  const p = (req.query as any).which === 'orig' ? r?.orig_path : r?.path;
+  if (!p || !fs.existsSync(p)) return reply.code(404).send('file not available');
+  spawn('explorer', [`"${path.normalize(p)}"`], { detached: true, windowsVerbatimArguments: true }).on('error', () => {});
+  return { ok: true };
+});
 
 app.post('/api/reveal/:id', async (req) => {
   const r = fileRow(idOf(req));
