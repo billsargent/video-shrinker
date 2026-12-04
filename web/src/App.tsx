@@ -535,9 +535,47 @@ function Vid({ src, vref, onTime, muted, label }: { src: string; vref?: any; onT
   );
 }
 
+/** Audio / subtitle / attachment tracks of the file and its original, side by side, with differences flagged. */
+function Tracks({ f }: { f: any }) {
+  const [d, setD] = useState<any>(null);
+  useEffect(() => { api(`/tracks/${f.id}`).then(setD).catch(() => setD({ cur: { error: 'could not read tracks' } })); }, [f.id]);
+  if (!d) return <p className="muted">Reading tracks…</p>;
+  const sides: [string, any][] = d.orig ? [['Original', d.orig], ['Encoded', d.cur]] : [['This file', d.cur]];
+  const label = (t: any, kind: string) => [t.lang !== 'und' ? t.lang : 'unknown language', t.codec, kind === 'audio' && t.channels ? `${t.channels}ch` : '', kind === 'audio' && t.bitrate ? `${Math.round(t.bitrate / 1000)}k` : ''].filter(Boolean).join(' · ') + (t.title ? ` – ${t.title}` : '');
+  let plan: any[] = [];
+  try { plan = f.audio_plan ? JSON.parse(f.audio_plan) : []; } catch {}
+  const sig = (t: any) => `${t.lang}|${t.title}`; // a converted track (e.g. ASS→SRT, FLAC→Opus) still counts as present
+  const missing = (kind: 'audio' | 'subs', t: any) => d.orig && d.cur && !d.cur.error && !(d.cur[kind] || []).some((x: any) => sig(x) === sig(t));
+  return (
+    <div className="tracks">
+      {sides.map(([name, s]) => (
+        <section key={name} className="tside">
+          <h4>{name} {s?.video && <span className="muted small">· {s.video} · {fmtB(s.size)}</span>}</h4>
+          {!s ? <p className="muted small">File not available.</p> : s.error ? <p className="warnc small">{s.error}</p> : <>
+            {(['audio', 'subs'] as const).map((kind) => (
+              <div key={kind}>
+                <div className="muted small">{kind === 'audio' ? 'Audio' : 'Subtitles'} ({(s[kind] || []).length})</div>
+                {!(s[kind] || []).length && <div className="small muted">none</div>}
+                {(s[kind] || []).map((t: any, i: number) => {
+                  const planned = kind === 'audio' && plan[t.aidx]?.keep === false; // dropped on purpose (language setting)
+                  const gone = name === 'Original' && missing(kind, t);
+                  return <div key={i} className={`small trk ${gone && !planned ? 'gone' : ''}`}>{label(t, kind === 'audio' ? 'audio' : 'sub')}
+                    {gone && (planned ? <span className="muted"> – removed by your audio language setting</span> : <b> – not in encoded file</b>)}</div>;
+                })}
+              </div>
+            ))}
+            <div className="muted small">Attachments (fonts): {s.attachments || 0}{d.orig && name === 'Original' && s.attachments > (d.cur?.attachments || 0) && <b className="warnc"> – encoded file has {d.cur?.attachments || 0}</b>}</div>
+          </>}
+        </section>
+      ))}
+      {d.notes && <p className={`small ${d.notes.includes('⚠') ? 'warnc' : 'muted'}`}>Encode notes: {d.notes}</p>}
+    </div>
+  );
+}
+
 function Player({ f, onClose }: { f: any; onClose: () => void }) {
   const hasOrig = !!f.orig_path;
-  const [mode, setMode] = useState<'play' | 'side' | 'frame'>('play');
+  const [mode, setMode] = useState<'play' | 'side' | 'frame' | 'tracks'>('play');
   const [which, setWhich] = useState('cur');
   const [t0, setT0] = useState(0);
   const [cur, setCur] = useState(0);
@@ -555,7 +593,13 @@ function Player({ f, onClose }: { f: any; onClose: () => void }) {
           <button className={mode === 'play' ? 'on' : ''} onClick={() => setMode('play')}>Play</button>
           <button className={mode === 'side' ? 'on' : ''} disabled={!hasOrig} onClick={() => setMode('side')}>Side by side</button>
           <button className={mode === 'frame' ? 'on' : ''} disabled={!hasOrig} onClick={() => setMode('frame')}>Frame compare</button>
+          <button className={mode === 'tracks' ? 'on' : ''} onClick={() => setMode('tracks')}>Tracks</button>
           <button onClick={onClose}>✕</button>
+        </div>
+        <div className="row small">
+          <span className="muted">Open in my video player (full subtitle support):</span>
+          <button onClick={() => api(`/open/${f.id}`, {})}>{hasOrig ? 'Encoded' : 'This file'}</button>
+          {hasOrig && <button onClick={() => api(`/open/${f.id}?which=orig`, {})}>Original</button>}
         </div>
         {f.status === 'done' && !hasOrig && <p className="muted small">Comparison needs the original, which is only kept when “Move original to folder” is selected in Settings.</p>}
         {mode === 'play' && <>
@@ -572,6 +616,7 @@ function Player({ f, onClose }: { f: any; onClose: () => void }) {
           <SeekBar duration={dur} cur={cur} onSeek={seek} />
         </>}
         {mode === 'frame' && <FrameCompare f={f} />}
+        {mode === 'tracks' && <Tracks f={f} />}
         <div className="muted small">{f.codec} {resText(f)} · {fmtD(dur)} · {fmtB(f.size)}{f.vmaf ? ` · VMAF ${f.vmaf.toFixed(1)}` : ''}</div>
       </div>
     </div>
