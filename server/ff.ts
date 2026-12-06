@@ -38,7 +38,8 @@ export function run(cmd: string, args: string[], opts: { onStdout?: (b: Buffer) 
   return new Promise<{ code: number; stdout: Buffer; stderr: string }>((resolve, reject) => {
     // detached: own process group, so a Ctrl+C in the server's terminal doesn't kill ffmpeg behind the app's back –
     // the shutdown routine decides whether to wait or cancel. killAll() still stops them, and so does process exit.
-    const p = spawn(cmd, args, { windowsHide: true, env: opts.env, cwd: opts.cwd, detached: true });
+    // Only ffmpeg/ffprobe: a detached process can't bring a window to the front, which hid the Browse dialogs.
+    const p = spawn(cmd, args, { windowsHide: true, env: opts.env, cwd: opts.cwd, detached: cmd === BIN.ffmpeg || cmd === BIN.ffprobe });
     running.add(p);
     opts.onSpawn?.(p);
     const out: Buffer[] = [];
