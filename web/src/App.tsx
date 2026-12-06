@@ -150,8 +150,10 @@ function Dash({ st, onPlay }: { st: any; onPlay: PlayFn }) {
           </div>
         ))}
       </div>
+      {light.length > 0 && <div className="muted small ljhead">Analysis / fingerprint / health workers ({light.length})</div>}
+      {/* Fixed-height box that scrolls on its own, oldest job first: the log below never moves as jobs come and go. */}
       {light.length > 0 && <div className="lightjobs">
-        {light.map((j: any) => (
+        {light.slice().sort((a: any, b: any) => a.started - b.started || a.id - b.id).map((j: any) => (
           <div className="ljob" key={j.id}><span className={`kind ${j.kind}`}>{j.kind}</span><span className="name">{j.name}</span><span className="muted small">{j.stage}</span><Progress v={j.pct} max={100} cls="thin" /></div>
         ))}
       </div>}
