@@ -29,6 +29,81 @@ const n0 = (x: any) => +x || 0;
 
 type PlayFn = (f: any) => void;
 
+/** Header dropdown: shows the open library, switches to another, or opens the manager. */
+function LibrarySwitcher({ st }: { st: any }) {
+  const [libs, setLibs] = useState<any[]>([]);
+  const [manage, setManage] = useState(false);
+  const cur = st?.library;
+  const refresh = () => api('/libraries').then((d) => setLibs(d.libraries)).catch(() => {});
+  useEffect(() => { refresh(); }, [cur?.id]);
+  useEffect(() => { if (cur?.name) document.title = `Video Shrinker – ${cur.name}`; }, [cur?.name]);
+  const switchTo = async (id: string) => {
+    if (!id || id === cur?.id) return;
+    const running = st?.jobs?.length || 0;
+    if (running && !confirm(`Cancel ${running} running job(s)? They'll be re-queued and resume when you come back to this library.`)) return;
+    await api(`/libraries/${id}/switch`, { cancelRunning: true });
+    location.reload(); // every tab, setting and list now comes from the other library
+  };
+  return (
+    <>
+      <select className="libsel" title="Library" value={cur?.id || ''} disabled={!!st?.switching}
+        onChange={(e) => (e.target.value === '__manage' ? setManage(true) : switchTo(e.target.value))}>
+        {libs.map((l) => <option key={l.id} value={l.id}>📚 {l.name}</option>)}
+        <option value="__manage">Manage libraries…</option>
+      </select>
+      {st?.switching && <span className="pill warn">switching…</span>}
+      {manage && <LibraryManager libs={libs} refresh={refresh} onSwitch={switchTo} onClose={() => { setManage(false); refresh(); }} />}
+    </>
+  );
+}
+
+function LibraryManager({ libs, refresh, onSwitch, onClose }: { libs: any[]; refresh: () => void; onSwitch: (id: string) => void; onClose: () => void }) {
+  const [name, setName] = useState('');
+  const [copy, setCopy] = useState(true);
+  useEffect(() => { const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose(); addEventListener('keydown', k); return () => removeEventListener('keydown', k); }, []);
+  const create = async () => { await api('/libraries', { name, copySettings: copy }); setName(''); refresh(); };
+  const importDb = async () => {
+    const p = await api('/pick', { kind: 'db', title: "Choose another install's vr.db (in its data folder)" });
+    if (!p.path) return;
+    const n = prompt('Name for the imported library:', name || 'Imported');
+    if (n == null) return;
+    await api('/libraries', { name: n, importDb: p.path }); refresh();
+  };
+  return (
+    <div className="modal" onClick={onClose}>
+      <div className="modalbox help" onClick={(e) => e.stopPropagation()}>
+        <div className="row"><b className="grow">Libraries</b><button onClick={onClose}>✕</button></div>
+        <p className="muted small">Each library is a separate set of folders with its own settings, queue, history, duplicates and log. One is open at a time;
+          switching cancels running jobs (they're re-queued) and everything resumes where it left off when you come back.</p>
+        <table>
+          <thead><tr><th>Library</th><th>Files</th><th>Done</th><th>To do</th><th>Saved</th><th /></tr></thead>
+          <tbody>{libs.map((l) => (
+            <tr key={l.id}>
+              <td><b>{l.name}</b>{l.active && <span className="pill ok" style={{ marginLeft: 8 }}>open</span>}</td>
+              <td>{n0(l.counts?.files).toLocaleString()}</td><td>{n0(l.counts?.done).toLocaleString()}</td><td>{n0(l.counts?.todo).toLocaleString()}</td><td>{fmtB(l.counts?.saved)}</td>
+              <td className="acts">
+                {!l.active && <button onClick={() => onSwitch(l.id)}>Open</button>}
+                <button onClick={async () => { const n = prompt('New name:', l.name); if (n) { await fetch(`/api/libraries/${l.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: n }) }); refresh(); } }}>Rename</button>
+                {!l.active && l.id !== 'main' && <button className="danger" onClick={async () => {
+                  if (prompt(`Delete library "${l.name}"? This removes its settings, history and duplicate data (your video files are not touched).\nType the library name to confirm:`) !== l.name) return;
+                  const r = await fetch(`/api/libraries/${l.id}`, { method: 'DELETE' }); if (!r.ok) alert((await r.json()).message); refresh();
+                }}>Delete</button>}
+              </td>
+            </tr>))}</tbody>
+        </table>
+        <h4>New library</h4>
+        <div className="row">
+          <input className="grow" placeholder="Name, e.g. Anime or Movies" value={name} onChange={(e) => setName(e.target.value)} />
+          <label className="small"><input type="checkbox" checked={copy} onChange={(e) => setCopy(e.target.checked)} /> copy settings from the open library (not its folders)</label>
+          <button className="primary" disabled={!name.trim()} onClick={create}>Create</button>
+        </div>
+        <div className="row"><button onClick={importDb}>Import from another install…</button>
+          <span className="muted small">Copies that install's <code>data\vr.db</code> in as a new library (stop that copy of the app first).</span></div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   // Tab lives in the URL hash (#files, #dupes, …) so tabs can be linked, bookmarked and survive a refresh.
   const [tab, setTabState] = useState(() => location.hash.slice(1).split('?')[0] || 'dash');
@@ -48,6 +123,7 @@ export default function App() {
     <div className="app">
       <header>
         <h1>Video Shrinker</h1>
+        <LibrarySwitcher st={st} />
         <nav>{tabs.map(([k, l, badge]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}{badge ? <span className="badge">{badge}</span> : null}</button>)}</nav>
         <span className={`pill ${!st || st.offline ? 'bad' : !anyOn ? 'warn' : 'ok'}`}>
           {!st || st.offline ? 'server offline' : !anyOn ? 'idle' : !st.inSchedule ? 'waiting for schedule' : 'working'}

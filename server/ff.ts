@@ -12,12 +12,12 @@ export function applyBin(s: { ffmpegPath?: string; ffprobePath?: string }) {
 }
 
 /** Open a native Windows folder/file dialog on this PC and return the chosen path (null if cancelled). */
-export async function pickPath(kind: 'folder' | 'file', title: string, start?: string) {
+export async function pickPath(kind: 'folder' | 'file', title: string, start?: string, filter = 'Programs (*.exe)|*.exe|All files (*.*)|*.*') {
   const ps = kind === 'folder'
     ? `$d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description=$env:VR_TITLE; $d.ShowNewFolderButton=$true; if($env:VR_START){$d.SelectedPath=$env:VR_START}; if($d.ShowDialog($f) -eq 'OK'){[Console]::Out.Write($d.SelectedPath)}`
-    : `$d=New-Object System.Windows.Forms.OpenFileDialog; $d.Title=$env:VR_TITLE; $d.Filter='Programs (*.exe)|*.exe|All files (*.*)|*.*'; if($env:VR_START){$d.InitialDirectory=[IO.Path]::GetDirectoryName($env:VR_START)}; if($d.ShowDialog($f) -eq 'OK'){[Console]::Out.Write($d.FileName)}`;
+    : `$d=New-Object System.Windows.Forms.OpenFileDialog; $d.Title=$env:VR_TITLE; $d.Filter=$env:VR_FILTER; if($env:VR_START){$d.InitialDirectory=[IO.Path]::GetDirectoryName($env:VR_START)}; if($d.ShowDialog($f) -eq 'OK'){[Console]::Out.Write($d.FileName)}`;
   const script = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.Form -Property @{TopMost=$true}; ${ps}`;
-  const r = await run('powershell', ['-NoProfile', '-STA', '-Command', script], { env: { ...process.env, VR_TITLE: title, VR_START: start || '' } });
+  const r = await run('powershell', ['-NoProfile', '-STA', '-Command', script], { env: { ...process.env, VR_TITLE: title, VR_START: start || '', VR_FILTER: filter } });
   return r.stdout.toString('utf8').trim() || null;
 }
 
