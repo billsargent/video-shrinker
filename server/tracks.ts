@@ -123,14 +123,14 @@ function subAction(codec: string, container: 'mkv' | 'mp4') {
   return codec === 'mov_text' ? 'copy' : TEXT_SUBS.has(codec) ? 'mov_text' : 'drop';
 }
 
-export function trackArgs(st: Streams, plan: APlan[], container: 'mkv' | 'mp4', s: Settings, opt: { subs: boolean; attach: boolean }) {
+export function trackArgs(st: Streams, plan: APlan[], container: 'mkv' | 'mp4', s: Settings, opt: { subs: boolean; attach: boolean; audioFix?: boolean }) {
   const a: string[] = [], notes: string[] = [];
   let k = 0;
   for (const p of plan) {
     if (!p.keep) continue;
     a.push('-map', `0:a:${p.aidx}`);
-    if (p.reencode) {
-      const br = `${Math.round(p.target / 1000)}k`;
+    if (p.reencode || opt.audioFix) { // audioFix: rebuild even tracks that would normally be copied
+      const br = `${Math.round((p.target || audioTarget(s, p.channels || 2)) / 1000)}k`;
       if (s.audioCodec === 'opus') { a.push(`-c:a:${k}`, 'libopus', `-b:a:${k}`, br); if (p.channels > 2) a.push(`-mapping_family:a:${k}`, '1'); }
       else a.push(`-c:a:${k}`, 'aac', `-b:a:${k}`, br);
     } else a.push(`-c:a:${k}`, 'copy');
@@ -138,6 +138,7 @@ export function trackArgs(st: Streams, plan: APlan[], container: 'mkv' | 'mp4', 
     a.push(`-disposition:a:${k}`, k === 0 ? 'default' : '0');
     k++;
   }
+  if (opt.audioFix && k) { a.push('-af', 'aresample=async=1:first_pts=0'); notes.push('audio rebuilt to get past errors in the source'); }
   const dropped = plan.filter((p) => !p.keep);
   if (dropped.length) notes.push(`audio dropped: ${dropped.map((p) => `${p.lang} (${p.why})`).join(', ')}`);
   if (st.subs.length) {

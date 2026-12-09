@@ -97,6 +97,7 @@ function Dash({ st, onPlay }: { st: any; onPlay: PlayFn }) {
   const total = n0(s.total), pending = n0(s.pending), ready = n0(s.ready);
   const encDone = n0(s.done), encQueue = n0(s.toEncode) + n0(s.toTest) + n0(s.toAudio) + n0(s.encoding);
   const heavy = st.jobs.filter((j: any) => j.kind === 'encode' || j.kind === 'repair');
+  const [showLog, setShowLog] = useState(false);
   const light = st.jobs.filter((j: any) => j.kind !== 'encode' && j.kind !== 'repair');
   return (
     <>
@@ -157,7 +158,8 @@ function Dash({ st, onPlay }: { st: any; onPlay: PlayFn }) {
           <div className="ljob" key={j.id}><span className={`kind ${j.kind}`}>{j.kind}</span><span className="name">{j.name}</span><span className="muted small">{j.stage}</span><Progress v={j.pct} max={100} cls="thin" /></div>
         ))}
       </div>}
-      <h2>Activity</h2>
+      <div className="row acthead"><h2 className="grow">Activity</h2><button onClick={() => setShowLog(true)}>Full log…</button></div>
+      {showLog && <LogView onClose={() => setShowLog(false)} />}
       <pre className="log">{st.log.slice().reverse().join('\n')}</pre>
     </>
   );
@@ -237,7 +239,34 @@ function AudioCell({ r }: { r: any }) {
 
 // ───────────────────────── Health ─────────────────────────
 
-const FIX_LABEL: Record<string, string> = { remux: 'Rebuild container (fast, lossless)', reencode: 'Re-encode with error concealment', none: 'Not repairable here' };
+const FIX_LABEL: Record<string, string> = { remux: 'Rebuild container (fast, lossless)', reencode: 'Re-encode with error concealment', audio: 'Rebuild audio only (video copied)', none: 'Not repairable here' };
+/** Full activity history from the database, newest first, with search and paging. */
+function LogView({ onClose }: { onClose: () => void }) {
+  const [rows, setRows] = useState<any[]>([]);
+  const [total, setTotal] = useState(0);
+  const [term, setTerm] = useState('');
+  const [more, setMore] = useState(true);
+  const fetchPage = async (q: string, before?: number) => {
+    const d = await api(`/log?limit=300&q=${encodeURIComponent(q)}${before ? `&before=${before}` : ''}`);
+    setTotal(d.total); setMore(d.rows.length === 300);
+    setRows((r) => (before ? [...r, ...d.rows] : d.rows));
+  };
+  useEffect(() => { fetchPage(''); const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose(); addEventListener('keydown', k); return () => removeEventListener('keydown', k); }, []);
+  return (
+    <div className="modal" onClick={onClose}>
+      <div className="modalbox" onClick={(e) => e.stopPropagation()}>
+        <div className="row"><b className="grow">Full log <span className="muted small">({total.toLocaleString()} lines, last 90 days)</span></b><button onClick={onClose}>✕</button></div>
+        <form className="row" onSubmit={(e) => { e.preventDefault(); fetchPage(term); }}>
+          <input className="grow" placeholder="Search, e.g. Failed, Retrying, a file name…" value={term} onChange={(e) => setTerm(e.target.value)} />
+          <button type="submit">Search</button>{term && <button type="button" onClick={() => { setTerm(''); fetchPage(''); }}>Clear</button>}
+        </form>
+        <pre className="log full">{rows.map((r) => `${new Date(r.ts).toLocaleString()}  ${r.msg}`).join('\n') || 'No matching lines.'}</pre>
+        {more && rows.length > 0 && <div><button onClick={() => fetchPage(term, rows[rows.length - 1].id)}>Load older</button></div>}
+      </div>
+    </div>
+  );
+}
+
 function Health({ st, onPlay }: { st: any; onPlay: PlayFn }) {
   const [rows, setRows] = useState<any[] | null>(null);
   const [help, setHelp] = useState(false);
@@ -252,7 +281,8 @@ function Health({ st, onPlay }: { st: any; onPlay: PlayFn }) {
     if (done.length) { setQueued((q) => new Set([...q].filter((id) => !done.includes(id)))); done.forEach((id) => seen.current.delete(id)); load(); }
   }, [st]);
   const checkLabel = (id: number) => (checking.has(id) ? `Checking ${Math.round(checking.get(id).pct)}%` : queued.has(id) ? 'Queued…' : '🔍 Check');
-  const load = () => api('/files?status=broken&limit=500&sort=size').then((d) => setRows(d.rows));
+  // Problem files plus encodes that failed outright (e.g. audio errors), so both can be repaired from here.
+  const load = () => Promise.all(['broken', 'failed'].map((st) => api(`/files?status=${st}&limit=500&sort=size`))).then(([b, f]) => setRows([...b.rows, ...f.rows]));
   useEffect(() => { load(); const t = setInterval(load, 5000); return () => clearInterval(t); }, []);
   if (!rows) return <p className="muted">Loading…</p>;
   const fixable = rows.filter((r) => r.fix === 'remux' || r.fix === 'reencode');
@@ -268,6 +298,7 @@ function Health({ st, onPlay }: { st: any; onPlay: PlayFn }) {
         {rows.length > 0 && <button title="Decode every frame of each file listed here to confirm and count the damage" onClick={() => check(rows.map((r) => r.id))}>🔍 Check all</button>}
         {rows.length > 0 && <>
           <button title="Rebuild the container of every file listed (fast, lossless)" onClick={() => confirm(`Remux all ${rows.length} file(s)? Originals follow your "originals" setting.`) && repair(rows.map((r) => r.id), 'remux')}>Remux all</button>
+          <button title="Rebuild only the audio of every file listed, copying the video (fast)" onClick={() => confirm(`Rebuild the audio of all ${rows.length} file(s)? The video is copied untouched. Originals follow your "originals" setting.`) && repair(rows.map((r) => r.id), 'audio')}>Repair audio all</button>
           <button title="Re-encode every file listed with error concealment (slow)" onClick={() => confirm(`Re-encode all ${rows.length} file(s)? This is a full encode per file. Originals follow your "originals" setting.`) && repair(rows.map((r) => r.id), 'reencode')}>Re-encode all</button>
           <button title="Hide every file listed from this page (marks them skipped)" onClick={async () => { if (!confirm(`Ignore all ${rows.length} problem file(s)? They are marked skipped and leave this list.`)) return; for (const r of rows) await api(`/files/${r.id}`, { action: 'ignore' }); load(); }}>Ignore all</button>
           {rows.some((r) => r.health === 'junk') && <button className="danger" onClick={() => remove(rows.filter((r) => r.health === 'junk').map((r) => r.id))}>Remove all junk</button>}
@@ -284,13 +315,14 @@ function Health({ st, onPlay }: { st: any; onPlay: PlayFn }) {
             <td>{r.width ? <button className="play" onClick={() => onPlay(r)}>▶</button> : null}</td>
             <td className="name" title={r.path}>{base(r.path)}</td>
             <td>{fmtB(r.size)}</td>
-            <td className="small"><span className={`tag ${r.health === 'junk' ? 'failed' : 'broken'}`}>{r.health}</span> {r.health_issue}</td>
+            <td className="small"><span className={`tag ${r.health === 'junk' ? 'failed' : 'broken'}`}>{r.status === 'failed' ? 'failed' : r.health}</span> {r.health_issue || r.error}</td>
             <td className="small">{FIX_LABEL[r.fix] || '—'}</td>
             <td className="acts">
               {r.fix !== 'none' && <button title={FIX_LABEL[r.fix]} onClick={() => repair([r.id])}>🛠 Repair</button>}
               <button title="Decode every frame to confirm and count the damage (files that turn out fine go back to analysis)" disabled={checking.has(r.id) || queued.has(r.id)} onClick={() => check([r.id])}>{checkLabel(r.id)}</button>
               <button title="Try remux" onClick={() => repair([r.id], 'remux')}>remux</button>
               <button title="Try re-encode" onClick={() => repair([r.id], 'reencode')}>re-encode</button>
+              <button title="Rebuild only the audio (decode and re-encode it, tolerating errors); the video is copied untouched" onClick={() => repair([r.id], 'audio')}>audio</button>
               <button title="Ignore" onClick={async () => { await api(`/files/${r.id}`, { action: 'ignore' }); load(); }}>ignore</button>
               <button className="danger" onClick={() => remove([r.id])}>remove</button>
               <button onClick={() => api(`/reveal/${r.id}`, {})}>📂</button>
@@ -331,6 +363,7 @@ function RepairHelp({ onClose }: { onClose: () => void }) {
           <li>Missing duration or index, cut-off end, or “can't open” → <b>remux</b></li>
           <li>Decode errors that are only timestamp problems → <b>remux</b></li>
           <li>Any other decode errors → <b>re-encode</b></li>
+          <li><b>Audio</b> rebuilds only the sound (decoded and re-encoded, skipping bad frames and re-syncing gaps) and copies the video untouched – for files that fail with audio errors. A failed audio rebuild escalates to <b>re-encode</b></li>
           <li>A failed remux escalates to <b>re-encode</b>; if that also fails the file is marked <b>Not repairable here</b></li>
           <li>MP4s with a missing index (“moov atom”) are always not repairable – rebuilding one needs an intact file from the same device or app</li>
         </ul>

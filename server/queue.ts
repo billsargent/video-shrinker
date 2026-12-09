@@ -43,8 +43,12 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const fmtB = (b: number) => (b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : (b / 1e6).toFixed(0) + ' MB');
 const errMsg = (e: any) => String(e?.message || e).slice(0, 500);
 
+const LOG_DAYS = 90;
+const logLine = (ts: number, m: string) => `${new Date(ts).toLocaleTimeString()}  ${m}`;
 export function log(m: string) {
-  const line = `${new Date().toLocaleTimeString()}  ${m}`;
+  const ts = Date.now();
+  try { q.run('INSERT INTO log(ts,msg) VALUES(?,?)', ts, m); } catch { /* never let logging break a job */ }
+  const line = logLine(ts, m);
   state.log.push(line);
   if (state.log.length > 300) state.log.splice(0, 100);
   console.log(line);
@@ -79,7 +83,12 @@ function resetRunning() {
   q.run('UPDATE files SET checked=0 WHERE checked=2');
 }
 
-export async function recover() { resetRunning(); await cleanupTmp(); pruneThumbs(); }
+export async function recover() {
+  // Keep LOG_DAYS of history in the database; the dashboard shows the latest lines, reloaded across restarts.
+  q.run('DELETE FROM log WHERE ts < ?', Date.now() - LOG_DAYS * 86400_000);
+  state.log = q.all('SELECT ts, msg FROM (SELECT * FROM log ORDER BY id DESC LIMIT 300) ORDER BY id').map((r) => logLine(r.ts, r.msg));
+  resetRunning(); await cleanupTmp(); pruneThumbs();
+}
 
 /** Drop cached thumbnails whose file is gone or has changed (an encode changes the size, which is part of the key). */
 function pruneThumbs() {
@@ -175,7 +184,7 @@ function start(kind: Phase, r: Row, fn: (r: Row, alive: () => boolean, job: Job)
     .finally(() => { busy.delete(r.id); kind === 'encode' || kind === 'repair' ? eActive-- : aActive--; state.jobs.delete(r.id); });
 }
 
-function markBroken(r: Row, health: 'broken' | 'junk', issue: string, fix: 'remux' | 'reencode' | 'none', extra: Row = {}) {
+function markBroken(r: Row, health: 'broken' | 'junk', issue: string, fix: 'remux' | 'reencode' | 'audio' | 'none', extra: Row = {}) {
   update(r.id, { ...extra, status: 'broken', health, health_issue: issue, fix, decision: null, reason: issue });
   log(`Problem: ${path.basename(r.path)} – ${issue}`);
 }
@@ -264,16 +273,21 @@ const pctOf = (x: number) => `${(Math.abs(x) * 100).toFixed(1)}%`;
  */
 async function encodeWithRetries(r: Row, o: EncOpts, job: Job, alive: () => boolean, label: string, tracks: { st: Streams; plan: APlan[] }, maxBytes = Infinity): Promise<string[]> {
   const s = getSettings();
-  const all = [{ hwdec: !!o.hwdec, subs: true, attach: true }, { hwdec: false, subs: true, attach: true }, { hwdec: false, subs: true, attach: false }, { hwdec: false, subs: false, attach: false }];
-  const tries = all.filter((t, i) => all.findIndex((x) => x.hwdec === t.hwdec && x.subs === t.subs && x.attach === t.attach) === i)
-    .filter((t) => (t.attach || tracks.st.attachments > 0) && (t.subs || tracks.st.subs.length > 0)); // skip variants that change nothing
+  // Last resort: rebuild the audio (decode to PCM and re-encode, tolerating errors, re-syncing to timestamps). Copied audio
+  // with bad frames or timestamps otherwise fails every attempt the same way.
+  const hasAudio = tracks.plan.some((p) => p.keep);
+  const all = [{ hwdec: !!o.hwdec, subs: true, attach: true, audioFix: false }, { hwdec: false, subs: true, attach: true, audioFix: false },
+    { hwdec: false, subs: true, attach: false, audioFix: false }, { hwdec: false, subs: false, attach: false, audioFix: false },
+    { hwdec: false, subs: true, attach: true, audioFix: true }, { hwdec: false, subs: false, attach: false, audioFix: true }];
+  const tries = all.filter((t, i) => all.findIndex((x) => x.hwdec === t.hwdec && x.subs === t.subs && x.attach === t.attach && x.audioFix === t.audioFix) === i)
+    .filter((t) => (t.attach || tracks.st.attachments > 0) && (t.subs || tracks.st.subs.length > 0) && (!t.audioFix || hasAudio)); // skip variants that change nothing
   let err = '';
   for (const [i, t] of tries.entries()) {
-    job.stage = label + (i ? ` (retry ${i}: ${[t.hwdec ? '' : 'sw decode', t.attach ? '' : 'no fonts', t.subs ? '' : 'no subs'].filter(Boolean).join(', ')})` : '');
+    job.stage = label + (i ? ` (retry ${i}: ${[t.hwdec ? '' : 'sw decode', t.attach ? '' : 'no fonts', t.subs ? '' : 'no subs', t.audioFix ? 'audio rebuilt' : ''].filter(Boolean).join(', ')})` : '');
     job.pct = 0;
     const ta = trackArgs(tracks.st, tracks.plan, o.container, s, t);
     let proc: ChildProcess | undefined, tooBig = false;
-    const res = await run(BIN.ffmpeg, encodeArgs({ ...o, hwdec: t.hwdec, trackArgs: ta.args, progress: true }), {
+    const res = await run(BIN.ffmpeg, encodeArgs({ ...o, hwdec: t.hwdec, repair: o.repair || t.audioFix, trackArgs: ta.args, progress: true }), {
       onSpawn: (p) => { proc = p; },
       onStdout: progressParser(r.duration, (pct, sp, bytes) => {
         job.pct = pct; job.speed = sp;
@@ -284,6 +298,7 @@ async function encodeWithRetries(r: Row, o: EncOpts, job: Job, alive: () => bool
     if (tooBig) throw new TooBig(`stopped at ${Math.round(job.pct)}%: new file already too big to be worth keeping, original kept`);
     if (res.code === 0) return ta.notes;
     err = res.stderr.trim().split('\n').slice(-3).join(' ');
+    if (i < tries.length - 1) log(`Retrying ${job.name} (attempt ${i + 1} failed): ${err.slice(0, 300) || 'ffmpeg failed'}`);
   }
   throw new Error(err || 'ffmpeg failed');
 }
@@ -416,8 +431,8 @@ async function encodeJob(r: Row, alive: () => boolean, job: Job) {
 
 async function repairJob(r: Row, alive: () => boolean, job: Job) {
   const s = getSettings();
-  const fix = r.fix === 'reencode' ? 'reencode' : 'remux';
-  const prev = r.health_issue || 'problem';
+  const fix = r.fix === 'reencode' ? 'reencode' : r.fix === 'audio' ? 'audio' : 'remux';
+  const prev = r.health_issue || (r.error ? String(r.error).slice(0, 200) : 'problem'); // failed encodes carry their reason in error
   try {
     if (fix === 'remux') {
       const tmp = tmpFor(r, '.mkv');
@@ -437,6 +452,30 @@ async function repairJob(r: Row, alive: () => boolean, job: Job) {
           fix: null, checked: 0, hashed: 0, decision: null, error: null });
       });
       log(`Repaired ${job.name} by remux – queued for analysis`);
+    } else if (fix === 'audio') {
+      // Video copied untouched; audio decoded and re-encoded with error tolerance and timestamp re-sync.
+      const p = r.width ? r : { ...r, ...(await probe(r.path)) };
+      const tracks = await getTracks(p, s, job);
+      if (!tracks.plan.some((x) => x.keep)) throw new Error('no audio track to repair');
+      const tmp = tmpFor(r, '.mkv');
+      update(r.id, { tmp_path: tmp });
+      job.stage = 'repair: rebuilding audio (video copied)';
+      const ta = trackArgs(tracks.st, tracks.plan, 'mkv', s, { subs: true, attach: true, audioFix: true });
+      const res = await run(BIN.ffmpeg, encodeArgs({ ...baseOpts(p, s, tmp), container: 'mkv', videoCopy: true, repair: true, hwdec: false, trackArgs: ta.args, progress: true }),
+        { onStdout: progressParser(p.duration || 0, (pct, sp) => { job.pct = pct; job.speed = sp; }) });
+      if (!alive()) return;
+      if (res.code) throw new Error(res.stderr.trim().split('\n').slice(-2).join(' ') || 'audio rebuild failed');
+      job.stage = 'verifying';
+      const p2 = await probe(tmp);
+      if (!p2.duration) throw new Error('rebuilt file unreadable');
+      const { target, mtime, origPath } = await finalize(r.id, r.path, tmp, '.mkv', s);
+      const st = await fsp.stat(target);
+      tx(() => {
+        q.run('DELETE FROM files WHERE path=? AND id<>?', target, r.id);
+        update(r.id, { status: 'new', path: target, size: st.size, mtime, tmp_path: null, orig_path: origPath, health: 'repaired', health_issue: `audio rebuilt (was: ${prev})`,
+          fix: null, checked: 0, hashed: 0, decision: null, error: null, track_notes: ta.notes.join(' · ') || null });
+      });
+      log(`Repaired ${job.name}: audio rebuilt – queued for analysis`);
     } else {
       const p = r.width ? r : { ...r, ...(await probe(r.path)) };
       const ext = '.' + s.container;
@@ -457,7 +496,7 @@ async function repairJob(r: Row, alive: () => boolean, job: Job) {
     }
   } catch (e) {
     // Escalate: a failed remux suggests a re-encode; a failed re-encode means it's not fixable here.
-    await failJob(r, job, e, alive, { status: 'broken', fix: fix === 'remux' ? 'reencode' : 'none', health_issue: `${prev} | ${fix} failed: ${errMsg(e)}` });
+    await failJob(r, job, e, alive, { status: 'broken', fix: fix === 'reencode' ? 'none' : 'reencode', health_issue: `${prev} | ${fix} failed: ${errMsg(e)}` });
   }
 }
 
@@ -468,8 +507,8 @@ export function queueCheck(ids: number[]) {
   return ids.length;
 }
 
-export function queueRepair(ids: number[] | 'all', fix?: 'remux' | 'reencode') {
-  const where = ids === 'all' ? `status='broken' AND fix IN ('remux','reencode')` : `status IN ('broken','failed') AND id IN (${ids.map(Number).join(',') || -1})`;
+export function queueRepair(ids: number[] | 'all', fix?: 'remux' | 'reencode' | 'audio') {
+  const where = ids === 'all' ? `status='broken' AND fix IN ('remux','reencode','audio')` : `status IN ('broken','failed') AND id IN (${ids.map(Number).join(',') || -1})`;
   const n = q.run(`UPDATE files SET status='analyzed', decision='repair', priority=1e18${fix ? `, fix='${fix}'` : ''} WHERE ${where}`).changes;
   if (n) { state.run.repair = true; log(`Queued ${n} file(s) for repair`); }
   return n;
