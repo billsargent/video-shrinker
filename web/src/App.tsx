@@ -91,14 +91,13 @@ function Step({ n, title, desc, on, phase, done, total, children, disabled, onAc
 
 function Dash({ st, onPlay }: { st: any; onPlay: PlayFn }) {
   const [issues, setIssues] = useState<string[]>([]);
+  const [showLog, setShowLog] = useState(false); // hooks must stay above the early return below
   useEffect(() => { api('/health').then((h) => setIssues(h.issues)).catch(() => {}); }, []);
   if (!st) return <p className="muted">Connecting…</p>;
   const s = st.sum;
   const total = n0(s.total), pending = n0(s.pending), ready = n0(s.ready);
   const encDone = n0(s.done), encQueue = n0(s.toEncode) + n0(s.toTest) + n0(s.toAudio) + n0(s.encoding);
-  const heavy = st.jobs.filter((j: any) => j.kind === 'encode' || j.kind === 'repair');
-  const [showLog, setShowLog] = useState(false);
-  const light = st.jobs.filter((j: any) => j.kind !== 'encode' && j.kind !== 'repair');
+  const heavy = st.jobs.filter((j: any) => j.kind === 'encode' || j.kind === 'repair');  const light = st.jobs.filter((j: any) => j.kind !== 'encode' && j.kind !== 'repair');
   return (
     <>
       {issues.map((i) => <div key={i} className="alert">⚠ {i}</div>)}
