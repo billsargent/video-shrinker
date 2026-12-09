@@ -18,6 +18,7 @@ export const state = {
   run: { analyze: false, hash: false, check: false, encode: false, repair: false } as Record<Phase, boolean>,
   scanning: 0, scanFound: 0, lowDisk: false, gen: 0, encRate: 0, dupesDirty: false, buildingDupes: false, stopping: false, shuttingDown: false,
   dupeProgress: null as null | { stage: string; pct: number; started: number },
+  checkQueue: new Set<number>(), // single-file health checks requested from the Health tab
   jobs: new Map<number, Job>(), log: [] as string[],
 };
 
@@ -132,6 +133,14 @@ export function tick() {
     let r: Row | undefined;
     if (state.run.analyze && (r = q.get(`SELECT * FROM files WHERE status='new' LIMIT 1`))) { update(r.id, { status: 'analyzing' }); start('analyze', r, analyze); continue; }
     if (state.run.hash && s.dupes && (r = q.get(`SELECT * FROM files WHERE hashed=0 AND ${READY} AND id NOT IN (${busyList()}) LIMIT 1`))) { update(r.id, { hashed: 2 }); start('hash', r, hashJob); continue; }
+    // Health checks asked for one file at a time run even when the Health check step is off, using the same slots.
+    if (state.checkQueue.size) {
+      const id = state.checkQueue.values().next().value as number;
+      state.checkQueue.delete(id);
+      r = q.get('SELECT * FROM files WHERE id=?', id);
+      if (r && !busy.has(id) && !['analyzing', 'encoding'].includes(r.status)) { update(id, { checked: 2 }); start('check', r, checkJob); }
+      continue;
+    }
     if (state.run.check && (r = q.get(`SELECT * FROM files WHERE checked=0 AND ${READY} AND id NOT IN (${busyList()}) LIMIT 1`))) { update(r.id, { checked: 2 }); start('check', r, checkJob); continue; }
     break;
   }
@@ -222,7 +231,12 @@ async function checkJob(r: Row, alive: () => boolean, job: Job) {
     if (!alive()) return void update(r.id, { checked: 0 });
     if (res.errors || res.failed) {
       if (r.status === 'done') return void update(r.id, { checked: 1, health: 'issues', health_issue: `${res.errors} decode errors: ${res.first}` });
-      markBroken(r, 'broken', `${res.errors} decode error${res.errors === 1 ? '' : 's'}: ${res.first}`, res.tsOnly ? 'remux' : 'reencode', { checked: 1 });
+      // Keep "not repairable" (e.g. missing MP4 index) rather than suggesting a re-encode that can't open the file.
+      markBroken(r, 'broken', `${res.errors} decode error${res.errors === 1 ? '' : 's'}: ${res.first}`, r.fix === 'none' ? 'none' : res.tsOnly ? 'remux' : 'reencode', { checked: 1 });
+    } else if (r.status === 'broken') {
+      // Flagged as a problem earlier, but every frame decodes: send it back through analysis.
+      update(r.id, { checked: 1, health: 'ok', status: 'new', fix: null, health_issue: null, reason: null, decision: null });
+      log(`Health check: ${path.basename(r.path)} decodes cleanly – re-queued for analysis`);
     } else update(r.id, { checked: 1, health: r.health === 'repaired' ? 'repaired' : 'ok' });
   } catch (e) {
     if (alive()) update(r.id, { checked: -1, error: errMsg(e) }); else update(r.id, { checked: 0 });
@@ -445,6 +459,13 @@ async function repairJob(r: Row, alive: () => boolean, job: Job) {
     // Escalate: a failed remux suggests a re-encode; a failed re-encode means it's not fixable here.
     await failJob(r, job, e, alive, { status: 'broken', fix: fix === 'remux' ? 'reencode' : 'none', health_issue: `${prev} | ${fix} failed: ${errMsg(e)}` });
   }
+}
+
+/** Queue full-decode health checks for specific files (runs alongside the other workers). */
+export function queueCheck(ids: number[]) {
+  for (const id of ids) state.checkQueue.add(+id);
+  if (ids.length) log(`Queued ${ids.length} health check(s)`);
+  return ids.length;
 }
 
 export function queueRepair(ids: number[] | 'all', fix?: 'remux' | 'reencode') {

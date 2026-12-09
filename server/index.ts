@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { db, q, tx, THUMB_DIR } from './db.js';
 import { getSettings, saveSettings, scratchDir } from './settings.js';
-import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase, startDupeRebuild, backfillOutputSize } from './queue.js';
+import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase, startDupeRebuild, backfillOutputSize, queueCheck } from './queue.js';
 import { autoPlan } from './dupes.js';
 import { dispose } from './dispose.js';
 import { calibration } from './scorer.js';
@@ -87,6 +87,7 @@ app.post('/api/files/:id', async (req) => {
   return { ok: true };
 });
 
+app.post('/api/check', async (req) => ({ queued: queueCheck(((req.body as any).ids || []).map(Number).filter(Number.isFinite)) }));
 app.post('/api/repair', async (req) => {
   const { ids, fix } = req.body as { ids: number[] | 'all'; fix?: 'remux' | 'reencode' };
   return { queued: queueRepair(ids, fix === 'remux' || fix === 'reencode' ? fix : undefined) };

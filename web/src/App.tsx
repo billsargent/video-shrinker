@@ -56,7 +56,7 @@ export default function App() {
       <main>
         {tab === 'dash' && <Dash st={st} onPlay={setPlaying} />}
         {tab === 'files' && <Files onPlay={setPlaying} />}
-        {tab === 'health' && <Health onPlay={setPlaying} />}
+        {tab === 'health' && <Health st={st} onPlay={setPlaying} />}
         {tab === 'dupes' && <Dupes st={st} onPlay={setPlaying} />}
         {tab === 'insights' && <Insights />}
         {tab === 'settings' && <SettingsView />}
@@ -238,9 +238,20 @@ function AudioCell({ r }: { r: any }) {
 // ───────────────────────── Health ─────────────────────────
 
 const FIX_LABEL: Record<string, string> = { remux: 'Rebuild container (fast, lossless)', reencode: 'Re-encode with error concealment', none: 'Not repairable here' };
-function Health({ onPlay }: { onPlay: PlayFn }) {
+function Health({ st, onPlay }: { st: any; onPlay: PlayFn }) {
   const [rows, setRows] = useState<any[] | null>(null);
   const [help, setHelp] = useState(false);
+  const [queued, setQueued] = useState<Set<number>>(new Set());
+  const checking = new Map<number, any>((st?.jobs || []).filter((j: any) => j.kind === 'check').map((j: any) => [j.id, j]));
+  const check = async (ids: number[]) => { await api('/check', { ids }); setQueued((q) => new Set([...q, ...ids])); };
+  // A queued check leaves "queued" once its job has run (row reloads every 5 s with the result).
+  const seen = useRef(new Set<number>());
+  useEffect(() => {
+    for (const id of checking.keys()) seen.current.add(id);
+    const done = [...queued].filter((id) => seen.current.has(id) && !checking.has(id));
+    if (done.length) { setQueued((q) => new Set([...q].filter((id) => !done.includes(id)))); done.forEach((id) => seen.current.delete(id)); load(); }
+  }, [st]);
+  const checkLabel = (id: number) => (checking.has(id) ? `Checking ${Math.round(checking.get(id).pct)}%` : queued.has(id) ? 'Queued…' : '🔍 Check');
   const load = () => api('/files?status=broken&limit=500&sort=size').then((d) => setRows(d.rows));
   useEffect(() => { load(); const t = setInterval(load, 5000); return () => clearInterval(t); }, []);
   if (!rows) return <p className="muted">Loading…</p>;
@@ -254,7 +265,14 @@ function Health({ onPlay }: { onPlay: PlayFn }) {
       <div className="row">
         <span>{rows.length} problem files · {fixable.length} repairable</span>
         {fixable.length > 0 && <button className="primary" onClick={() => repair('all')}>🛠 Repair all repairable</button>}
-        {rows.some((r) => r.health === 'junk') && <button className="danger" onClick={() => remove(rows.filter((r) => r.health === 'junk').map((r) => r.id))}>Remove all junk</button>}
+        {rows.length > 0 && <button title="Decode every frame of each file listed here to confirm and count the damage" onClick={() => check(rows.map((r) => r.id))}>🔍 Check all</button>}
+        {rows.length > 0 && <>
+          <button title="Rebuild the container of every file listed (fast, lossless)" onClick={() => confirm(`Remux all ${rows.length} file(s)? Originals follow your "originals" setting.`) && repair(rows.map((r) => r.id), 'remux')}>Remux all</button>
+          <button title="Re-encode every file listed with error concealment (slow)" onClick={() => confirm(`Re-encode all ${rows.length} file(s)? This is a full encode per file. Originals follow your "originals" setting.`) && repair(rows.map((r) => r.id), 'reencode')}>Re-encode all</button>
+          <button title="Hide every file listed from this page (marks them skipped)" onClick={async () => { if (!confirm(`Ignore all ${rows.length} problem file(s)? They are marked skipped and leave this list.`)) return; for (const r of rows) await api(`/files/${r.id}`, { action: 'ignore' }); load(); }}>Ignore all</button>
+          {rows.some((r) => r.health === 'junk') && <button className="danger" onClick={() => remove(rows.filter((r) => r.health === 'junk').map((r) => r.id))}>Remove all junk</button>}
+          <button className="danger" title="Remove every file listed (Recycle Bin or move folder, per your settings)" onClick={() => remove(rows.map((r) => r.id))}>Remove all</button>
+        </>}
         <button className="helpbtn" onClick={() => setHelp(true)}>? What do these mean</button>
       </div>
       {help && <RepairHelp onClose={() => setHelp(false)} />}
@@ -270,6 +288,7 @@ function Health({ onPlay }: { onPlay: PlayFn }) {
             <td className="small">{FIX_LABEL[r.fix] || '—'}</td>
             <td className="acts">
               {r.fix !== 'none' && <button title={FIX_LABEL[r.fix]} onClick={() => repair([r.id])}>🛠 Repair</button>}
+              <button title="Decode every frame to confirm and count the damage (files that turn out fine go back to analysis)" disabled={checking.has(r.id) || queued.has(r.id)} onClick={() => check([r.id])}>{checkLabel(r.id)}</button>
               <button title="Try remux" onClick={() => repair([r.id], 'remux')}>remux</button>
               <button title="Try re-encode" onClick={() => repair([r.id], 'reencode')}>re-encode</button>
               <button title="Ignore" onClick={async () => { await api(`/files/${r.id}`, { action: 'ignore' }); load(); }}>ignore</button>
