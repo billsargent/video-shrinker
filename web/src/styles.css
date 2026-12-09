@@ -110,3 +110,5 @@ button.chipbtn { padding:2px 10px; border-radius:99px; font-size:12px; }
 .fside .name { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .job.rebuild { margin-bottom:12px; display:flex; flex-direction:column; gap:6px; border-color:var(--accent); }
 .tracks { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:12px; } .tracks > p { grid-column:1/-1; } .tside { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; display:flex; flex-direction:column; gap:6px; } .tside h4 { margin:0; } .trk { padding:1px 0; } .trk.gone { color:var(--bad); }
+.acthead { margin:24px 0 8px; } .acthead h2 { margin:0; } .log.full { max-height:65vh; }
+.profile { border:1px solid var(--line); border-radius:8px; padding:10px; display:flex; flex-direction:column; gap:8px; } .profile .row > input { width:220px; } .pgrid { display:grid; grid-template-columns:repeat(auto-fill,minmax(200px,1fr)); gap:8px; }

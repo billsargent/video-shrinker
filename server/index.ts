@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { db, q, tx, THUMB_DIR } from './db.js';
 import { getSettings, saveSettings, scratchDir } from './settings.js';
-import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase, startDupeRebuild, backfillOutputSize } from './queue.js';
+import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase, startDupeRebuild, backfillOutputSize, queueCheck } from './queue.js';
 import { autoPlan } from './dupes.js';
 import { dispose } from './dispose.js';
 import { calibration } from './scorer.js';
@@ -87,9 +87,19 @@ app.post('/api/files/:id', async (req) => {
   return { ok: true };
 });
 
+// Full activity history (the dashboard only shows the latest lines). Newest first; page with before=<id>.
+app.get('/api/log', async (req) => {
+  const p = req.query as any;
+  const where: string[] = [], args: any[] = [];
+  if (p.q) { where.push('msg LIKE ?'); args.push(`%${p.q}%`); }
+  if (+p.before) { where.push('id < ?'); args.push(+p.before); }
+  const rows = q.all(`SELECT id, ts, msg FROM log ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT ?`, ...args, Math.min(1000, +p.limit || 300));
+  return { rows, total: q.get('SELECT COUNT(*) n FROM log')!.n };
+});
+app.post('/api/check', async (req) => ({ queued: queueCheck(((req.body as any).ids || []).map(Number).filter(Number.isFinite)) }));
 app.post('/api/repair', async (req) => {
-  const { ids, fix } = req.body as { ids: number[] | 'all'; fix?: 'remux' | 'reencode' };
-  return { queued: queueRepair(ids, fix === 'remux' || fix === 'reencode' ? fix : undefined) };
+  const { ids, fix } = req.body as { ids: number[] | 'all'; fix?: 'remux' | 'reencode' | 'audio' };
+  return { queued: queueRepair(ids, fix === 'remux' || fix === 'reencode' || fix === 'audio' ? fix : undefined) };
 });
 app.post('/api/requeue-skipped', async () => ({ changed: requeueSkipped() }));
 app.post('/api/retry-failed', async () => ({ changed: q.run(`UPDATE files SET status='new', error=NULL WHERE status='failed'`).changes }));

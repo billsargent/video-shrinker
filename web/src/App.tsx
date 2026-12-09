@@ -56,7 +56,7 @@ export default function App() {
       <main>
         {tab === 'dash' && <Dash st={st} onPlay={setPlaying} />}
         {tab === 'files' && <Files onPlay={setPlaying} />}
-        {tab === 'health' && <Health onPlay={setPlaying} />}
+        {tab === 'health' && <Health st={st} onPlay={setPlaying} />}
         {tab === 'dupes' && <Dupes st={st} onPlay={setPlaying} />}
         {tab === 'insights' && <Insights />}
         {tab === 'settings' && <SettingsView />}
@@ -97,6 +97,7 @@ function Dash({ st, onPlay }: { st: any; onPlay: PlayFn }) {
   const total = n0(s.total), pending = n0(s.pending), ready = n0(s.ready);
   const encDone = n0(s.done), encQueue = n0(s.toEncode) + n0(s.toTest) + n0(s.toAudio) + n0(s.encoding);
   const heavy = st.jobs.filter((j: any) => j.kind === 'encode' || j.kind === 'repair');
+  const [showLog, setShowLog] = useState(false);
   const light = st.jobs.filter((j: any) => j.kind !== 'encode' && j.kind !== 'repair');
   return (
     <>
@@ -157,7 +158,8 @@ function Dash({ st, onPlay }: { st: any; onPlay: PlayFn }) {
           <div className="ljob" key={j.id}><span className={`kind ${j.kind}`}>{j.kind}</span><span className="name">{j.name}</span><span className="muted small">{j.stage}</span><Progress v={j.pct} max={100} cls="thin" /></div>
         ))}
       </div>}
-      <h2>Activity</h2>
+      <div className="row acthead"><h2 className="grow">Activity</h2><button onClick={() => setShowLog(true)}>Full log…</button></div>
+      {showLog && <LogView onClose={() => setShowLog(false)} />}
       <pre className="log">{st.log.slice().reverse().join('\n')}</pre>
     </>
   );
@@ -237,11 +239,50 @@ function AudioCell({ r }: { r: any }) {
 
 // ───────────────────────── Health ─────────────────────────
 
-const FIX_LABEL: Record<string, string> = { remux: 'Rebuild container (fast, lossless)', reencode: 'Re-encode with error concealment', none: 'Not repairable here' };
-function Health({ onPlay }: { onPlay: PlayFn }) {
+const FIX_LABEL: Record<string, string> = { remux: 'Rebuild container (fast, lossless)', reencode: 'Re-encode with error concealment', audio: 'Rebuild audio only (video copied)', none: 'Not repairable here' };
+/** Full activity history from the database, newest first, with search and paging. */
+function LogView({ onClose }: { onClose: () => void }) {
+  const [rows, setRows] = useState<any[]>([]);
+  const [total, setTotal] = useState(0);
+  const [term, setTerm] = useState('');
+  const [more, setMore] = useState(true);
+  const fetchPage = async (q: string, before?: number) => {
+    const d = await api(`/log?limit=300&q=${encodeURIComponent(q)}${before ? `&before=${before}` : ''}`);
+    setTotal(d.total); setMore(d.rows.length === 300);
+    setRows((r) => (before ? [...r, ...d.rows] : d.rows));
+  };
+  useEffect(() => { fetchPage(''); const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose(); addEventListener('keydown', k); return () => removeEventListener('keydown', k); }, []);
+  return (
+    <div className="modal" onClick={onClose}>
+      <div className="modalbox" onClick={(e) => e.stopPropagation()}>
+        <div className="row"><b className="grow">Full log <span className="muted small">({total.toLocaleString()} lines, last 90 days)</span></b><button onClick={onClose}>✕</button></div>
+        <form className="row" onSubmit={(e) => { e.preventDefault(); fetchPage(term); }}>
+          <input className="grow" placeholder="Search, e.g. Failed, Retrying, a file name…" value={term} onChange={(e) => setTerm(e.target.value)} />
+          <button type="submit">Search</button>{term && <button type="button" onClick={() => { setTerm(''); fetchPage(''); }}>Clear</button>}
+        </form>
+        <pre className="log full">{rows.map((r) => `${new Date(r.ts).toLocaleString()}  ${r.msg}`).join('\n') || 'No matching lines.'}</pre>
+        {more && rows.length > 0 && <div><button onClick={() => fetchPage(term, rows[rows.length - 1].id)}>Load older</button></div>}
+      </div>
+    </div>
+  );
+}
+
+function Health({ st, onPlay }: { st: any; onPlay: PlayFn }) {
   const [rows, setRows] = useState<any[] | null>(null);
   const [help, setHelp] = useState(false);
-  const load = () => api('/files?status=broken&limit=500&sort=size').then((d) => setRows(d.rows));
+  const [queued, setQueued] = useState<Set<number>>(new Set());
+  const checking = new Map<number, any>((st?.jobs || []).filter((j: any) => j.kind === 'check').map((j: any) => [j.id, j]));
+  const check = async (ids: number[]) => { await api('/check', { ids }); setQueued((q) => new Set([...q, ...ids])); };
+  // A queued check leaves "queued" once its job has run (row reloads every 5 s with the result).
+  const seen = useRef(new Set<number>());
+  useEffect(() => {
+    for (const id of checking.keys()) seen.current.add(id);
+    const done = [...queued].filter((id) => seen.current.has(id) && !checking.has(id));
+    if (done.length) { setQueued((q) => new Set([...q].filter((id) => !done.includes(id)))); done.forEach((id) => seen.current.delete(id)); load(); }
+  }, [st]);
+  const checkLabel = (id: number) => (checking.has(id) ? `Checking ${Math.round(checking.get(id).pct)}%` : queued.has(id) ? 'Queued…' : '🔍 Check');
+  // Problem files plus encodes that failed outright (e.g. audio errors), so both can be repaired from here.
+  const load = () => Promise.all(['broken', 'failed'].map((st) => api(`/files?status=${st}&limit=500&sort=size`))).then(([b, f]) => setRows([...b.rows, ...f.rows]));
   useEffect(() => { load(); const t = setInterval(load, 5000); return () => clearInterval(t); }, []);
   if (!rows) return <p className="muted">Loading…</p>;
   const fixable = rows.filter((r) => r.fix === 'remux' || r.fix === 'reencode');
@@ -254,7 +295,15 @@ function Health({ onPlay }: { onPlay: PlayFn }) {
       <div className="row">
         <span>{rows.length} problem files · {fixable.length} repairable</span>
         {fixable.length > 0 && <button className="primary" onClick={() => repair('all')}>🛠 Repair all repairable</button>}
-        {rows.some((r) => r.health === 'junk') && <button className="danger" onClick={() => remove(rows.filter((r) => r.health === 'junk').map((r) => r.id))}>Remove all junk</button>}
+        {rows.length > 0 && <button title="Decode every frame of each file listed here to confirm and count the damage" onClick={() => check(rows.map((r) => r.id))}>🔍 Check all</button>}
+        {rows.length > 0 && <>
+          <button title="Rebuild the container of every file listed (fast, lossless)" onClick={() => confirm(`Remux all ${rows.length} file(s)? Originals follow your "originals" setting.`) && repair(rows.map((r) => r.id), 'remux')}>Remux all</button>
+          <button title="Rebuild only the audio of every file listed, copying the video (fast)" onClick={() => confirm(`Rebuild the audio of all ${rows.length} file(s)? The video is copied untouched. Originals follow your "originals" setting.`) && repair(rows.map((r) => r.id), 'audio')}>Repair audio all</button>
+          <button title="Re-encode every file listed with error concealment (slow)" onClick={() => confirm(`Re-encode all ${rows.length} file(s)? This is a full encode per file. Originals follow your "originals" setting.`) && repair(rows.map((r) => r.id), 'reencode')}>Re-encode all</button>
+          <button title="Hide every file listed from this page (marks them skipped)" onClick={async () => { if (!confirm(`Ignore all ${rows.length} problem file(s)? They are marked skipped and leave this list.`)) return; for (const r of rows) await api(`/files/${r.id}`, { action: 'ignore' }); load(); }}>Ignore all</button>
+          {rows.some((r) => r.health === 'junk') && <button className="danger" onClick={() => remove(rows.filter((r) => r.health === 'junk').map((r) => r.id))}>Remove all junk</button>}
+          <button className="danger" title="Remove every file listed (Recycle Bin or move folder, per your settings)" onClick={() => remove(rows.map((r) => r.id))}>Remove all</button>
+        </>}
         <button className="helpbtn" onClick={() => setHelp(true)}>? What do these mean</button>
       </div>
       {help && <RepairHelp onClose={() => setHelp(false)} />}
@@ -266,12 +315,14 @@ function Health({ onPlay }: { onPlay: PlayFn }) {
             <td>{r.width ? <button className="play" onClick={() => onPlay(r)}>▶</button> : null}</td>
             <td className="name" title={r.path}>{base(r.path)}</td>
             <td>{fmtB(r.size)}</td>
-            <td className="small"><span className={`tag ${r.health === 'junk' ? 'failed' : 'broken'}`}>{r.health}</span> {r.health_issue}</td>
+            <td className="small"><span className={`tag ${r.health === 'junk' ? 'failed' : 'broken'}`}>{r.status === 'failed' ? 'failed' : r.health}</span> {r.health_issue || r.error}</td>
             <td className="small">{FIX_LABEL[r.fix] || '—'}</td>
             <td className="acts">
               {r.fix !== 'none' && <button title={FIX_LABEL[r.fix]} onClick={() => repair([r.id])}>🛠 Repair</button>}
+              <button title="Decode every frame to confirm and count the damage (files that turn out fine go back to analysis)" disabled={checking.has(r.id) || queued.has(r.id)} onClick={() => check([r.id])}>{checkLabel(r.id)}</button>
               <button title="Try remux" onClick={() => repair([r.id], 'remux')}>remux</button>
               <button title="Try re-encode" onClick={() => repair([r.id], 'reencode')}>re-encode</button>
+              <button title="Rebuild only the audio (decode and re-encode it, tolerating errors); the video is copied untouched" onClick={() => repair([r.id], 'audio')}>audio</button>
               <button title="Ignore" onClick={async () => { await api(`/files/${r.id}`, { action: 'ignore' }); load(); }}>ignore</button>
               <button className="danger" onClick={() => remove([r.id])}>remove</button>
               <button onClick={() => api(`/reveal/${r.id}`, {})}>📂</button>
@@ -312,6 +363,7 @@ function RepairHelp({ onClose }: { onClose: () => void }) {
           <li>Missing duration or index, cut-off end, or “can't open” → <b>remux</b></li>
           <li>Decode errors that are only timestamp problems → <b>remux</b></li>
           <li>Any other decode errors → <b>re-encode</b></li>
+          <li><b>Audio</b> rebuilds only the sound (decoded and re-encoded, skipping bad frames and re-syncing gaps) and copies the video untouched – for files that fail with audio errors. A failed audio rebuild escalates to <b>re-encode</b></li>
           <li>A failed remux escalates to <b>re-encode</b>; if that also fails the file is marked <b>Not repairable here</b></li>
           <li>MP4s with a missing index (“moov atom”) are always not repairable – rebuilding one needs an intact file from the same device or app</li>
         </ul>
@@ -691,6 +743,49 @@ function AudioLangs({ s, set, chk }: { s: any; set: (k: string, v: any) => void;
   );
 }
 
+/** Per-folder overrides of a few key settings ("" in a select = use the global setting). */
+function Profiles({ s, set }: { s: any; set: (k: string, v: any) => void }) {
+  const ps: any[] = s.profiles || [];
+  const upd = (i: number, k: string, v: any) => set('profiles', ps.map((p, j) => (j === i ? { ...p, [k]: v } : p)));
+  const pick = (i: number, k: string, opts: [any, string][]) => (
+    <select value={ps[i][k] ?? ''} onChange={(e) => upd(i, k, e.target.value === '' ? null : isNaN(+e.target.value) ? e.target.value : +e.target.value)}>
+      <option value="">(use global)</option>{opts.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+    </select>);
+  const langs = (i: number) => {
+    const v = ps[i].keepAudioLangs;
+    const cur = v == null ? '' : !v.length ? 'all' : v.join(',');
+    return (
+      <select value={['', 'all', 'jpn', 'jpn,eng', 'eng'].includes(cur) ? cur : 'custom'} onChange={(e) => upd(i, 'keepAudioLangs', e.target.value === '' ? null : e.target.value === 'all' ? [] : e.target.value.split(','))}>
+        <option value="">(use global)</option><option value="all">Keep all audio</option><option value="jpn">Japanese only</option><option value="jpn,eng">Japanese + English</option><option value="eng">English only</option>
+        {!['', 'all', 'jpn', 'jpn,eng', 'eng'].includes(cur) && <option value="custom">{cur}</option>}
+      </select>);
+  };
+  return (
+    <fieldset><legend>Folder profiles</legend>
+      <p className="muted small">Different rules for different folders – e.g. anime at 720p with Japanese audio, everything else at full resolution with all audio.
+        The most specific matching folder wins; anything left at “use global” follows the settings above. Applied when a file is analyzed and encoded –
+        use <b>Re-check skipped</b> or ↻ Re-analyze for files already in the queue.</p>
+      {ps.map((p, i) => (
+        <div className="profile" key={i}>
+          <div className="row" style={{ marginBottom: 0 }}>
+            <input placeholder="Profile name (e.g. Anime)" value={p.name || ''} onChange={(e) => upd(i, 'name', e.target.value)} />
+            <PathInput value={p.folder || ''} title="Folder this profile applies to (and everything inside it)" placeholder="Folder" onChange={(v) => upd(i, 'folder', v)} />
+            <button className="danger" onClick={() => set('profiles', ps.filter((_, j) => j !== i))}>Remove</button>
+          </div>
+          <div className="pgrid">
+            <label>Encoder{pick(i, 'encoder', [['hevc_amf', 'HEVC – AMD GPU'], ['libx265', 'HEVC – x265 CPU'], ['libsvtav1', 'AV1 – SVT CPU']])}</label>
+            <label>Downscale to at most{pick(i, 'maxHeight', [[0, 'Keep resolution'], [2160, '2160p'], [1440, '1440p'], [1080, '1080p'], [720, '720p'], [480, '480p']])}</label>
+            <label>Cap frame rate at{pick(i, 'maxFps', [[0, 'Keep frame rate'], [60, '60 fps'], [30, '30 fps'], [25, '25 fps'], [24, '24 fps']])}</label>
+            <label>Audio languages{langs(i)}</label>
+            <label>Minimum saving{pick(i, 'minSaving', [[0.05, '5%'], [0.1, '10%'], [0.15, '15%'], [0.2, '20%'], [0.3, '30%']])}</label>
+          </div>
+        </div>
+      ))}
+      <div><button onClick={() => set('profiles', [...ps, { name: '', folder: '' }])}>+ Add folder profile</button></div>
+    </fieldset>
+  );
+}
+
 function SettingsView() {
   const [s, setS] = useState<any>(null);
   const [saved, setSaved] = useState(false);
@@ -716,6 +811,11 @@ function SettingsView() {
         <label>Encoder<select value={s.encoder} onChange={(e) => set('encoder', e.target.value)}>
           <option value="hevc_amf">HEVC – AMD GPU (fast)</option><option value="libx265">HEVC – x265 CPU (smaller, slower)</option><option value="libsvtav1">AV1 – SVT CPU (smallest, slowest)</option>
         </select></label>
+        <label>Encoder speed <span className="muted small">— faster = quicker queue, slightly bigger files at the same quality</span>
+          {s.encoder === 'hevc_amf' ? sel('amfQuality', [['speed', 'Speed (fastest)'], ['balanced', 'Balanced'], ['quality', 'Quality (slowest, smallest)']])
+            : s.encoder === 'libx265' ? sel('x265Preset', ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower'].map((p) => [p, p] as [string, string]))
+            : sel('svtPreset', [[12, '12 (fastest)'], [10, '10'], [8, '8 (default)'], [6, '6'], [4, '4 (slowest, smallest)']])}</label>
+        <label>{chk('tenBit')} 10-bit output for x265 (less banding in gradients – good for anime; AV1 is always 10-bit; the AMD GPU encoder is 8-bit only)</label>
         {(['hevc_amf', 'libx265', 'libsvtav1'] as const).map((e) => (
           <label key={e}>Quality {e} <span className="muted small">(lower = better/larger)</span>
             <input type="number" value={s.quality[e]} onChange={(ev) => set('quality', { ...s.quality, [e]: +ev.target.value })} /></label>
@@ -759,6 +859,7 @@ function SettingsView() {
           <label>{chk('scheduleHardStop')} Cancel running jobs when the window ends (they resume next window)</label>
         </>}
       </fieldset>
+      <Profiles s={s} set={set} />
       <fieldset><legend>Duplicates</legend>
         <label>{chk('dupes')} Fingerprint videos to find duplicates</label>
         <label>Similarity threshold (0–1){num('dupeThreshold', 0.05)}</label>

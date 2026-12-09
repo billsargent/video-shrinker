@@ -248,6 +248,7 @@ export interface EncOpts {
   fps?: number; maxHeight?: number; maxFps?: number; hwdec?: boolean; repair?: boolean; progress?: boolean;
   /** Per-track audio/subtitle/attachment args from tracks.ts; replaces the simple all-tracks handling. */
   trackArgs?: string[];
+  amfQuality?: string; x265Preset?: string; svtPreset?: number; tenBit?: boolean;
 }
 
 /** Should the audio be re-encoded (incompatible, lossless, or just oversized)? */
@@ -278,9 +279,9 @@ export function encodeArgs(o: EncOpts) {
     else if (o.width % 2 || o.height % 2) a.push('-vf', 'crop=trunc(iw/2)*2:trunc(ih/2)*2');
     if (o.maxFps && o.fps && o.fps > o.maxFps + 0.5) a.push('-fpsmax', String(o.maxFps));
     const q = String(o.q);
-    if (o.enc === 'hevc_amf') a.push('-c:v', 'hevc_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', q, '-qp_p', q, '-pix_fmt', 'nv12');
-    else if (o.enc === 'libx265') a.push('-c:v', 'libx265', '-preset', 'fast', '-crf', q, '-pix_fmt', 'yuv420p', '-x265-params', 'log-level=error');
-    else a.push('-c:v', 'libsvtav1', '-preset', '8', '-crf', q, '-pix_fmt', 'yuv420p10le');
+    if (o.enc === 'hevc_amf') a.push('-c:v', 'hevc_amf', '-quality', o.amfQuality || 'balanced', '-rc', 'cqp', '-qp_i', q, '-qp_p', q, '-pix_fmt', 'nv12');
+    else if (o.enc === 'libx265') a.push('-c:v', 'libx265', '-preset', o.x265Preset || 'fast', '-crf', q, '-pix_fmt', o.tenBit ? 'yuv420p10le' : 'yuv420p', '-x265-params', 'log-level=error');
+    else a.push('-c:v', 'libsvtav1', '-preset', String(o.svtPreset ?? 8), '-crf', q, '-pix_fmt', 'yuv420p10le');
     if (o.container === 'mp4' && o.enc !== 'libsvtav1') a.push('-tag:v', 'hvc1');
   }
   if (o.trackArgs) a.push(...o.trackArgs);

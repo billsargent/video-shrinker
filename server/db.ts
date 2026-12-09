@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS files(
 CREATE INDEX IF NOT EXISTS ix_status ON files(status, priority);
 CREATE INDEX IF NOT EXISTS ix_hashed ON files(hashed);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, msg TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_log_ts ON log(ts);
 CREATE TABLE IF NOT EXISTS dupes(grp INTEGER, file_id INTEGER, sim REAL, kind TEXT);
 CREATE TABLE IF NOT EXISTS dupe_ignore(a INTEGER, b INTEGER, PRIMARY KEY(a,b)); -- pairs marked "not duplicates" (a<b)
 `);
