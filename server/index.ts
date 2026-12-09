@@ -4,9 +4,10 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { db, q, tx, THUMB_DIR } from './db.js';
-import { getSettings, saveSettings, scratchDir } from './settings.js';
-import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase, startDupeRebuild, backfillOutputSize, queueCheck } from './queue.js';
+import { db, q, tx, thumbDir, openLibrary } from './db.js';
+import { activeLibrary, libDirOf, libraryExists, setActive, listLibraries, createLibrary, renameLibrary, deleteLibrary } from './libraries.js';
+import { getSettings, saveSettings, scratchDir, resetSettingsCache } from './settings.js';
+import { state, tick, recover, stopNow, scan, snapshot, log, requeueSkipped, setPhase, queueRepair, PHASES, Phase, startDupeRebuild, backfillOutputSize, queueCheck, switchLibrary } from './queue.js';
 import { autoPlan } from './dupes.js';
 import { dispose } from './dispose.js';
 import { calibration } from './scorer.js';
@@ -15,6 +16,8 @@ import { thumb, checkTools, applyBin, pickPath, frameAt, streamArgs, probe, BIN 
 
 const PORT = +(process.env.PORT || 5174);
 const app = Fastify();
+// Open the library that was active last time (db.ts opened "Main" on import).
+{ const lib = activeLibrary(); if (lib.id !== 'main') { if (libraryExists(lib.id)) { openLibrary(libDirOf(lib.id)); resetSettingsCache(); } else setActive('main'); } }
 await recover();
 applyBin(getSettings());
 let toolIssues = await checkTools();
@@ -29,14 +32,39 @@ app.get('/api/state', async () => snapshot());
 app.get('/api/events', (req, reply) => {
   reply.hijack();
   reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
-  const send = () => reply.raw.write(`data: ${JSON.stringify(snapshot())}\n\n`);
+  const send = () => { try { reply.raw.write(`data: ${JSON.stringify(snapshot())}\n\n`); } catch { /* mid library switch: next tick */ } };
   send();
   const t = setInterval(send, 1000);
   req.raw.on('close', () => clearInterval(t));
 });
 
+// While a library switch is in progress, everything but the switch itself and the live stream waits.
+app.addHook('onRequest', async (req, reply) => {
+  if (state.switching && req.url.startsWith('/api/') && !req.url.startsWith('/api/events') && !req.url.startsWith('/api/libraries'))
+    return reply.code(503).send({ message: 'Switching library – try again in a moment' });
+});
+
+// ---- libraries ----
+app.get('/api/libraries', async () => ({ libraries: listLibraries(), switching: state.switching }));
+app.post('/api/libraries', async (req) => {
+  const { name, copySettings, importDb } = req.body as { name: string; copySettings?: boolean; importDb?: string };
+  return { id: createLibrary(name, { importDb: importDb || undefined, copySettingsFrom: copySettings ? getSettings() : undefined }) };
+});
+app.post('/api/libraries/:id/switch', async (req, reply) => {
+  const id = String((req.params as any).id);
+  if (!libraryExists(id)) return reply.code(404).send({ message: 'Unknown library' });
+  if (id === activeLibrary().id) return { ok: true };
+  const jobs = [...state.jobs.values()].map((j) => `${j.kind}: ${j.name}`);
+  if (jobs.length && !(req.body as any)?.cancelRunning) return reply.code(409).send({ message: 'Jobs are running', jobs });
+  await switchLibrary(id);
+  return { ok: true };
+});
+app.patch('/api/libraries/:id', async (req) => { renameLibrary(String((req.params as any).id), String((req.body as any).name || '')); return { ok: true }; });
+app.delete('/api/libraries/:id', async (req) => { deleteLibrary(String((req.params as any).id)); return { ok: true }; });
+
 app.post('/api/pick', async (req) => {
   const { kind, title, start } = req.body as any;
+  if (kind === 'db') return { path: await pickPath('file', title || 'Choose a Video Shrinker database', start, 'Video Shrinker database (vr.db)|vr.db;*.db|All files (*.*)|*.*') };
   return { path: await pickPath(kind === 'file' ? 'file' : 'folder', title || 'Choose', start) };
 });
 
@@ -141,7 +169,7 @@ app.post('/api/reset-db', async () => {
   q.run('DELETE FROM dupe_ignore');
   q.run('DELETE FROM files');
   q.run('VACUUM');
-  for (const f of fs.readdirSync(THUMB_DIR)) fs.rmSync(path.join(THUMB_DIR, f), { force: true });
+  for (const f of fs.readdirSync(thumbDir())) fs.rmSync(path.join(thumbDir(), f), { force: true });
   state.encRate = 0;
   state.dupesDirty = false;
   log(`Database reset: ${n} file records cleared (settings kept)`);
@@ -265,9 +293,9 @@ app.get('/api/thumb/:id', async (req, reply) => {
   const id = idOf(req);
   const r = fileRow(id);
   if (!r) return reply.code(404).send();
-  const out = path.join(THUMB_DIR, `${id}_${r.size}.jpg`);
+  const out = path.join(thumbDir(), `${id}_${r.size}.jpg`);
   if (!fs.existsSync(out)) // replacing: drop this file's older thumbnails (from before it was encoded)
-    for (const f of fs.readdirSync(THUMB_DIR)) if (f.startsWith(`${id}_`)) fs.rmSync(path.join(THUMB_DIR, f), { force: true });
+    for (const f of fs.readdirSync(thumbDir())) if (f.startsWith(`${id}_`)) fs.rmSync(path.join(thumbDir(), f), { force: true });
   if (!fs.existsSync(out)) { try { await thumb(r.path, (r.duration || 10) * 0.3, out); } catch { return reply.code(404).send(); } }
   return reply.type('image/jpeg').header('cache-control', 'max-age=3600').send(fs.createReadStream(out));
 });

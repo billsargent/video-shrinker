@@ -106,6 +106,8 @@ export function scratchDir() {
 export const audioTarget = (s: Settings, ch: number) => Math.round(s.audioKbps * 1000 * (ch > 2 ? Math.min(ch, 8) / 2 * 0.75 : 1));
 
 let cache: Settings | null = null;
+/** Forget cached settings (after switching to another library's database). */
+export function resetSettingsCache() { cache = null; }
 /** Per-folder overrides. A null/undefined field means "use the global setting"; an empty keepAudioLangs means "keep all". */
 export interface Profile {
   name: string;

@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import type { ChildProcess } from 'node:child_process';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { db, q, update, tx, TMP_DIR, THUMB_DIR, DATA_DIR, Row } from './db.js';
-import { getSettings, settingsFor, audioTarget, scratchDir, Settings } from './settings.js';
-import { probe, quickHash, frameHashes, run, killAll, encodeArgs, remuxArgs, tailCheck, deepCheck, lengthProblem, progressParser, audioNeedsReencode, BIN, EncOpts } from './ff.js';
+import { db, q, update, tx, TMP_DIR, thumbDir, DATA_DIR, openLibrary, Row } from './db.js';
+import { libDirOf, setActive, activeLibrary } from './libraries.js';
+import { getSettings, settingsFor, resetSettingsCache, audioTarget, scratchDir, Settings } from './settings.js';
+import { applyBin, probe, quickHash, frameHashes, run, killAll, encodeArgs, remuxArgs, tailCheck, deepCheck, lengthProblem, progressParser, audioNeedsReencode, BIN, EncOpts } from './ff.js';
 import { score } from './scorer.js';
 import { sample } from './sampler.js';
 import { dispose } from './dispose.js';
@@ -16,7 +17,7 @@ export const PHASES: Phase[] = ['analyze', 'hash', 'check', 'encode', 'repair'];
 export interface Job { id: number; kind: Phase; name: string; stage: string; pct: number; speed: string; started: number }
 export const state = {
   run: { analyze: false, hash: false, check: false, encode: false, repair: false } as Record<Phase, boolean>,
-  scanning: 0, scanFound: 0, lowDisk: false, gen: 0, encRate: 0, dupesDirty: false, buildingDupes: false, stopping: false, shuttingDown: false,
+  scanning: 0, scanFound: 0, lowDisk: false, gen: 0, encRate: 0, dupesDirty: false, buildingDupes: false, stopping: false, shuttingDown: false, switching: false,
   dupeProgress: null as null | { stage: string; pct: number; started: number },
   checkQueue: new Set<number>(), // single-file health checks requested from the Health tab
   jobs: new Map<number, Job>(), log: [] as string[],
@@ -30,10 +31,11 @@ export function startDupeRebuild(why: 'auto' | 'manual') {
   const t = Date.now();
   state.dupeProgress = { stage: 'Starting', pct: 0, started: t };
   if (why === 'manual') log('Rebuilding duplicate groups…');
+  const g = state.gen, alive = () => g === state.gen; // a library switch bumps gen
   new Promise((r) => setImmediate(r)) // return to the caller first; loading fingerprints takes a moment
-    .then(() => buildDupes((stage, pct) => { state.dupeProgress = { stage, pct, started: t }; }))
+    .then(() => buildDupes((stage, pct) => { state.dupeProgress = { stage, pct, started: t }; }, alive))
     .then((n) => log(`Duplicate scan: ${n} groups (${((Date.now() - t) / 1000).toFixed(1)}s)`))
-    .catch((e) => log('Duplicate scan failed: ' + errMsg(e)))
+    .catch((e) => { if (alive()) log('Duplicate scan failed: ' + errMsg(e)); })
     .finally(() => { state.buildingDupes = false; state.dupeProgress = null; });
   return true;
 }
@@ -83,6 +85,26 @@ function resetRunning() {
   q.run('UPDATE files SET checked=0 WHERE checked=2');
 }
 
+/** Close the current library and open another; its queue, settings, log and history pick up where they left off. */
+export async function switchLibrary(id: string) {
+  if (state.switching) throw new Error('A library switch is already in progress');
+  if (state.scanning) throw new Error('Wait for "Load files" to finish first');
+  state.switching = true;
+  try {
+    await stopNow(); // cancels jobs (gen++), removes temp files, re-queues interrupted files, turns steps off
+    for (let i = 0; i < 100 && (state.jobs.size || state.buildingDupes); i++) await sleep(100); // let cancelled work unwind
+    openLibrary(libDirOf(id));
+    resetSettingsCache();
+    applyBin(getSettings());
+    Object.assign(state, { encRate: 0, dupesDirty: false, lowDisk: false, scanFound: 0, dupeProgress: null });
+    state.checkQueue.clear();
+    setActive(id);
+    await recover();
+    log(`Opened library "${activeLibrary().name}"`);
+    backfillOutputSize().catch((e) => log('Output size backfill failed: ' + errMsg(e)));
+  } finally { state.switching = false; }
+}
+
 export async function recover() {
   // Keep LOG_DAYS of history in the database; the dashboard shows the latest lines, reloaded across restarts.
   q.run('DELETE FROM log WHERE ts < ?', Date.now() - LOG_DAYS * 86400_000);
@@ -94,7 +116,7 @@ export async function recover() {
 function pruneThumbs() {
   const keep = new Set(q.all('SELECT id, size FROM files').map((r) => `${r.id}_${r.size}.jpg`));
   let n = 0;
-  for (const f of fs.readdirSync(THUMB_DIR)) if (!keep.has(f)) { fs.rmSync(path.join(THUMB_DIR, f), { force: true }); n++; }
+  for (const f of fs.readdirSync(thumbDir())) if (!keep.has(f)) { fs.rmSync(path.join(thumbDir(), f), { force: true }); n++; }
   if (n) log(`Removed ${n} outdated thumbnail(s)`);
 }
 
@@ -131,7 +153,7 @@ const busyList = () => [...busy].join(',') || '-1';
 const READY = `status IN ('analyzed','done','skipped')`;
 
 export function tick() {
-  if (state.shuttingDown) return; // don't start anything new while exiting
+  if (state.shuttingDown || state.switching) return; // don't start anything new while exiting or switching library
   const s = getSettings();
   if (!inSchedule(s)) {
     if (s.scheduleHardStop && state.jobs.size && !state.stopping) { state.stopping = true; stopNow(true).finally(() => (state.stopping = false)); }
@@ -519,8 +541,9 @@ export function queueRepair(ids: number[] | 'all', fix?: 'remux' | 'reencode' | 
 export async function backfillOutputSize() {
   const rows = q.all("SELECT id, path FROM files WHERE status='done' AND out_height IS NULL");
   let n = 0;
+  const g = state.gen;
   for (const r of rows) {
-    if (state.shuttingDown) return;
+    if (state.shuttingDown || g !== state.gen) return; // exiting, or library switched
     try {
       const p = await probe(r.path);
       // Only if it's still the same finished file (it may have been re-queued or removed meanwhile).
@@ -589,6 +612,7 @@ export function snapshot() {
   const s = getSettings();
   const sum = summary();
   return {
+    library: { id: activeLibrary().id, name: activeLibrary().name }, switching: state.switching,
     run: state.run, scanning: state.scanning > 0, scanFound: state.scanFound, lowDisk: state.lowDisk, inSchedule: inSchedule(s), buildingDupes: state.buildingDupes, dupeProgress: state.dupeProgress,
     jobs: [...state.jobs.values()], log: state.log.slice(-80), sum, encRate: state.encRate, dupesOn: s.dupes, folders: s.folders.length,
     eta: state.encRate && sum.queuedDur ? sum.queuedDur / (state.encRate * s.encodeConcurrency) : null,

@@ -45,7 +45,7 @@ function bandKeys(a: Uint32Array) {
   return s;
 }
 
-export async function buildDupes(progress: (stage: string, pct: number) => void = () => {}) {
+export async function buildDupes(progress: (stage: string, pct: number) => void = () => {}, alive: () => boolean = () => true) {
   // Hand control back to the event loop every ~40 ms so the API and dashboard stay responsive during long rebuilds.
   let last = Date.now();
   const breathe = async () => { if (Date.now() - last > 40) { await new Promise((r) => setImmediate(r)); last = Date.now(); } };
@@ -98,6 +98,7 @@ export async function buildDupes(progress: (stage: string, pct: number) => void 
   const done = new Set<string>();
   let k = 0;
   for (const [id, a] of H) {
+    if (!alive()) throw new Error('cancelled'); // library switched: stop before touching the new database
     progress('Comparing videos', 15 + (80 * k++) / Math.max(1, H.size));
     await breathe();
     const cnt = new Map<number, number>();
@@ -138,6 +139,7 @@ export async function buildDupes(progress: (stage: string, pct: number) => void 
     uni(c.short, c.long); mark(c.short, c.s, 'clip'); mark(c.long, c.s, 'clip');
   }
 
+  if (!alive()) throw new Error('cancelled');
   progress('Saving groups', 97);
   const groups = new Map<number, number[]>();
   for (const r of rows) { const g = find(r.id); let l = groups.get(g); if (!l) groups.set(g, (l = [])); l.push(r.id); }
