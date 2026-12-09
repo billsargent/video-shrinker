@@ -40,6 +40,12 @@ export interface Settings {
   detectAudioLang: boolean; // verify languages by listening (whisper)
   keepCommentary: boolean;
   scratchDir: string; // '' = app's data/tmp folder
+  amfQuality: 'speed' | 'balanced' | 'quality'; // AMD encoder speed preset
+  x265Preset: string; // ultrafast … veryslow
+  svtPreset: number; // SVT-AV1 0 (slowest) … 13 (fastest)
+  tenBit: boolean; // 10-bit output for x265 (AV1 is always 10-bit; the AMD HEVC encoder here is 8-bit only)
+  profiles: Profile[];
+  profileName?: string; // set at runtime by settingsFor()
   encodeInScratch: boolean;
 }
 
@@ -80,6 +86,11 @@ export const defaults: Settings = {
   detectAudioLang: true,
   keepCommentary: false,
   scratchDir: '',
+  amfQuality: 'balanced',
+  x265Preset: 'fast',
+  svtPreset: 8,
+  tenBit: false,
+  profiles: [],
   encodeInScratch: false,
 };
 
@@ -95,6 +106,33 @@ export function scratchDir() {
 export const audioTarget = (s: Settings, ch: number) => Math.round(s.audioKbps * 1000 * (ch > 2 ? Math.min(ch, 8) / 2 * 0.75 : 1));
 
 let cache: Settings | null = null;
+/** Per-folder overrides. A null/undefined field means "use the global setting"; an empty keepAudioLangs means "keep all". */
+export interface Profile {
+  name: string;
+  folder: string;
+  encoder?: Encoder | null;
+  maxHeight?: number | null;
+  maxFps?: number | null;
+  keepAudioLangs?: string[] | null;
+  minSaving?: number | null;
+}
+const PROFILE_KEYS = ['encoder', 'maxHeight', 'maxFps', 'keepAudioLangs', 'minSaving'] as const;
+
+/** Settings for one file: the global settings with the most specific matching folder profile applied on top. */
+export function settingsFor(file: string): Settings {
+  const s = getSettings();
+  const f = String(file).toLowerCase().replace(/\//g, '\\');
+  let best: Profile | undefined, bestLen = -1;
+  for (const p of s.profiles || []) {
+    const d = String(p.folder || '').toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+    if (d && f.startsWith(d + '\\') && d.length > bestLen) { best = p; bestLen = d.length; }
+  }
+  if (!best) return s;
+  const o: any = { ...s, profileName: best.name || best.folder };
+  for (const k of PROFILE_KEYS) if ((best as any)[k] != null) o[k] = (best as any)[k];
+  return o;
+}
+
 export function getSettings(): Settings {
   if (!cache) {
     const r = q.get("SELECT v FROM kv WHERE k='settings'");

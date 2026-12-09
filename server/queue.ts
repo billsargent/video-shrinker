@@ -3,7 +3,7 @@ import type { ChildProcess } from 'node:child_process';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { db, q, update, tx, TMP_DIR, THUMB_DIR, DATA_DIR, Row } from './db.js';
-import { getSettings, audioTarget, scratchDir, Settings } from './settings.js';
+import { getSettings, settingsFor, audioTarget, scratchDir, Settings } from './settings.js';
 import { probe, quickHash, frameHashes, run, killAll, encodeArgs, remuxArgs, tailCheck, deepCheck, lengthProblem, progressParser, audioNeedsReencode, BIN, EncOpts } from './ff.js';
 import { score } from './scorer.js';
 import { sample } from './sampler.js';
@@ -190,7 +190,7 @@ function markBroken(r: Row, health: 'broken' | 'junk', issue: string, fix: 'remu
 }
 
 async function analyze(r: Row, alive: () => boolean, job: Job) {
-  const s = getSettings();
+  const s = settingsFor(r.path); // folder profile applies
   try {
     job.stage = 'reading';
     const st = await fsp.stat(r.path);
@@ -215,7 +215,7 @@ async function analyze(r: Row, alive: () => boolean, job: Job) {
     const ap = await planAudio(r.path, p.duration, streams, s, s.container, (m) => (job.stage = m));
     const sc = score(p, st.size, s, !!r.encoded_by_us, ap);
     if (!alive()) return;
-    update(r.id, { ...base, audio_plan: JSON.stringify(ap.plan), out_width: null, out_height: null, bpp: sc.bpp, pred_saving: sc.pred, priority: sc.priority, decision: sc.decision, reason: sc.reason, error: null,
+    update(r.id, { ...base, audio_plan: JSON.stringify(ap.plan), out_width: null, out_height: null, bpp: sc.bpp, pred_saving: sc.pred, priority: sc.priority, decision: sc.decision, reason: sc.reason + (s.profileName ? ` · profile: ${s.profileName}` : ''), error: null,
       health: r.health === 'repaired' ? 'repaired' : null, fix: null, health_issue: r.health === 'repaired' ? r.health_issue : null, status: sc.decision === 'skip' ? 'skipped' : 'analyzed' });
   } catch (e) {
     if (alive()) update(r.id, { status: 'failed', decision: 'skip', error: errMsg(e) });
@@ -272,7 +272,7 @@ const pctOf = (x: number) => `${(Math.abs(x) * 100).toFixed(1)}%`;
  * then without subtitles – whatever had to be dropped comes back as notes so it's visible on the file.
  */
 async function encodeWithRetries(r: Row, o: EncOpts, job: Job, alive: () => boolean, label: string, tracks: { st: Streams; plan: APlan[] }, maxBytes = Infinity): Promise<string[]> {
-  const s = getSettings();
+  const s = settingsFor(r.path);
   // Last resort: rebuild the audio (decode to PCM and re-encode, tolerating errors, re-syncing to timestamps). Copied audio
   // with bad frames or timestamps otherwise fails every attempt the same way.
   const hasAudio = tracks.plan.some((p) => p.keep);
@@ -337,6 +337,7 @@ function baseOpts(r: Row, s: Settings, tmp: string): EncOpts {
     enc: s.encoder, q: s.quality[s.encoder], src: r.path, out: tmp, container: s.container, width: r.width, height: r.height, fps: r.fps,
     acodec: r.acodec, abitrate: r.abitrate, achannels: r.achannels, audioCodec: s.audioCodec, audioTarget: audioTarget(s, r.achannels || 2),
     maxHeight: s.maxHeight, maxFps: s.maxFps, hwdec: s.hwDecode,
+    amfQuality: s.amfQuality, x265Preset: s.x265Preset, svtPreset: s.svtPreset, tenBit: s.tenBit,
   };
 }
 /** Temp output: next to the source, or in the scratch folder when "encode in scratch" is on. */
@@ -370,7 +371,7 @@ function commitDone(r: Row, target: string, mtime: number, origPath: string | nu
 }
 
 async function encodeJob(r: Row, alive: () => boolean, job: Job) {
-  const s = getSettings();
+  const s = settingsFor(r.path);
   try {
     const audioOnly = r.decision === 'audio';
     const minSave = audioOnly ? 0.03 : s.minSaving;
@@ -430,7 +431,7 @@ async function encodeJob(r: Row, alive: () => boolean, job: Job) {
 }
 
 async function repairJob(r: Row, alive: () => boolean, job: Job) {
-  const s = getSettings();
+  const s = settingsFor(r.path);
   const fix = r.fix === 'reencode' ? 'reencode' : r.fix === 'audio' ? 'audio' : 'remux';
   const prev = r.health_issue || (r.error ? String(r.error).slice(0, 200) : 'problem'); // failed encodes carry their reason in error
   try {

@@ -743,6 +743,49 @@ function AudioLangs({ s, set, chk }: { s: any; set: (k: string, v: any) => void;
   );
 }
 
+/** Per-folder overrides of a few key settings ("" in a select = use the global setting). */
+function Profiles({ s, set }: { s: any; set: (k: string, v: any) => void }) {
+  const ps: any[] = s.profiles || [];
+  const upd = (i: number, k: string, v: any) => set('profiles', ps.map((p, j) => (j === i ? { ...p, [k]: v } : p)));
+  const pick = (i: number, k: string, opts: [any, string][]) => (
+    <select value={ps[i][k] ?? ''} onChange={(e) => upd(i, k, e.target.value === '' ? null : isNaN(+e.target.value) ? e.target.value : +e.target.value)}>
+      <option value="">(use global)</option>{opts.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+    </select>);
+  const langs = (i: number) => {
+    const v = ps[i].keepAudioLangs;
+    const cur = v == null ? '' : !v.length ? 'all' : v.join(',');
+    return (
+      <select value={['', 'all', 'jpn', 'jpn,eng', 'eng'].includes(cur) ? cur : 'custom'} onChange={(e) => upd(i, 'keepAudioLangs', e.target.value === '' ? null : e.target.value === 'all' ? [] : e.target.value.split(','))}>
+        <option value="">(use global)</option><option value="all">Keep all audio</option><option value="jpn">Japanese only</option><option value="jpn,eng">Japanese + English</option><option value="eng">English only</option>
+        {!['', 'all', 'jpn', 'jpn,eng', 'eng'].includes(cur) && <option value="custom">{cur}</option>}
+      </select>);
+  };
+  return (
+    <fieldset><legend>Folder profiles</legend>
+      <p className="muted small">Different rules for different folders – e.g. anime at 720p with Japanese audio, everything else at full resolution with all audio.
+        The most specific matching folder wins; anything left at “use global” follows the settings above. Applied when a file is analyzed and encoded –
+        use <b>Re-check skipped</b> or ↻ Re-analyze for files already in the queue.</p>
+      {ps.map((p, i) => (
+        <div className="profile" key={i}>
+          <div className="row" style={{ marginBottom: 0 }}>
+            <input placeholder="Profile name (e.g. Anime)" value={p.name || ''} onChange={(e) => upd(i, 'name', e.target.value)} />
+            <PathInput value={p.folder || ''} title="Folder this profile applies to (and everything inside it)" placeholder="Folder" onChange={(v) => upd(i, 'folder', v)} />
+            <button className="danger" onClick={() => set('profiles', ps.filter((_, j) => j !== i))}>Remove</button>
+          </div>
+          <div className="pgrid">
+            <label>Encoder{pick(i, 'encoder', [['hevc_amf', 'HEVC – AMD GPU'], ['libx265', 'HEVC – x265 CPU'], ['libsvtav1', 'AV1 – SVT CPU']])}</label>
+            <label>Downscale to at most{pick(i, 'maxHeight', [[0, 'Keep resolution'], [2160, '2160p'], [1440, '1440p'], [1080, '1080p'], [720, '720p'], [480, '480p']])}</label>
+            <label>Cap frame rate at{pick(i, 'maxFps', [[0, 'Keep frame rate'], [60, '60 fps'], [30, '30 fps'], [25, '25 fps'], [24, '24 fps']])}</label>
+            <label>Audio languages{langs(i)}</label>
+            <label>Minimum saving{pick(i, 'minSaving', [[0.05, '5%'], [0.1, '10%'], [0.15, '15%'], [0.2, '20%'], [0.3, '30%']])}</label>
+          </div>
+        </div>
+      ))}
+      <div><button onClick={() => set('profiles', [...ps, { name: '', folder: '' }])}>+ Add folder profile</button></div>
+    </fieldset>
+  );
+}
+
 function SettingsView() {
   const [s, setS] = useState<any>(null);
   const [saved, setSaved] = useState(false);
@@ -768,6 +811,11 @@ function SettingsView() {
         <label>Encoder<select value={s.encoder} onChange={(e) => set('encoder', e.target.value)}>
           <option value="hevc_amf">HEVC – AMD GPU (fast)</option><option value="libx265">HEVC – x265 CPU (smaller, slower)</option><option value="libsvtav1">AV1 – SVT CPU (smallest, slowest)</option>
         </select></label>
+        <label>Encoder speed <span className="muted small">— faster = quicker queue, slightly bigger files at the same quality</span>
+          {s.encoder === 'hevc_amf' ? sel('amfQuality', [['speed', 'Speed (fastest)'], ['balanced', 'Balanced'], ['quality', 'Quality (slowest, smallest)']])
+            : s.encoder === 'libx265' ? sel('x265Preset', ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower'].map((p) => [p, p] as [string, string]))
+            : sel('svtPreset', [[12, '12 (fastest)'], [10, '10'], [8, '8 (default)'], [6, '6'], [4, '4 (slowest, smallest)']])}</label>
+        <label>{chk('tenBit')} 10-bit output for x265 (less banding in gradients – good for anime; AV1 is always 10-bit; the AMD GPU encoder is 8-bit only)</label>
         {(['hevc_amf', 'libx265', 'libsvtav1'] as const).map((e) => (
           <label key={e}>Quality {e} <span className="muted small">(lower = better/larger)</span>
             <input type="number" value={s.quality[e]} onChange={(ev) => set('quality', { ...s.quality, [e]: +ev.target.value })} /></label>
@@ -811,6 +859,7 @@ function SettingsView() {
           <label>{chk('scheduleHardStop')} Cancel running jobs when the window ends (they resume next window)</label>
         </>}
       </fieldset>
+      <Profiles s={s} set={set} />
       <fieldset><legend>Duplicates</legend>
         <label>{chk('dupes')} Fingerprint videos to find duplicates</label>
         <label>Similarity threshold (0–1){num('dupeThreshold', 0.05)}</label>
